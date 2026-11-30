@@ -291,6 +291,9 @@ async fn sync_anchor(
             Ok(())
         }
         Reply::Failed { message } => Err(message),
+        Reply::Anchors(_) | Reply::Listing { .. } | Reply::FileGrant { .. } => {
+            Err("unexpected reply on sync".into())
+        }
     }
 }
 
@@ -330,6 +333,9 @@ async fn pull(
         }
         Reply::Behind { head } => Err(format!("unexpected behind {head} on pull")),
         Reply::Failed { message } => Err(message),
+        Reply::Anchors(_) | Reply::Listing { .. } | Reply::FileGrant { .. } => {
+            Err("unexpected reply on sync".into())
+        }
     }
 }
 

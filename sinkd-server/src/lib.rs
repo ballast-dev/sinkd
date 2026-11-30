@@ -10,7 +10,10 @@ use sinkd_core::{
     anchor_key, atomic_write, ensure_server_identity, issue_client, load_peers, open_session,
     random_bytes, secrets_eq, serve, socket_path, Role, Rules, ServerSettings,
 };
-use sinkd_proto::{decode, encode, event_key, rpc_key, up_key, Body, HeadEvent, Reply, Request, VERSION};
+use sinkd_proto::{
+    decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
+    Request, MIN_VERSION, VERSION,
+};
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -38,14 +41,29 @@ struct Anchor {
     lock: Arc<Mutex<()>>,
 }
 
+enum JobKind {
+    Reflect {
+        client_sends: bool,
+        delete: bool,
+        update_only: bool,
+        ignore: Vec<String>,
+    },
+    Send {
+        rel: PathBuf,
+        size: u64,
+        _mtime: i64,
+    },
+    Receive {
+        rel: PathBuf,
+        basis: Option<(u64, i64)>,
+    },
+}
+
 struct Permit {
     dir: PathBuf,
-    client_sends: bool,
-    delete: bool,
-    update_only: bool,
     anchor_key: String,
     client_id: String,
-    ignore: Vec<String>,
+    kind: JobKind,
     guard: OwnedMutexGuard<()>,
 }
 
@@ -230,7 +248,7 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
         Ok(request) => request,
         Err(e) => return Reply::Failed { message: e },
     };
-    if request.version != VERSION {
+    if request.version < MIN_VERSION || request.version > VERSION {
         return Reply::Failed { message: "protocol version mismatch".into() };
     }
     match &request.body {
@@ -279,6 +297,17 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
             *update_only,
         )
         .await,
+        Body::Anchors => list_anchors(hub, &request).await,
+        Body::List { anchor_key, dir } => list_dir(hub, &request, anchor_key, dir).await,
+        Body::Fetch { anchor_key, path } => {
+            file_grant(hub, data_port, &request, anchor_key, path, None, true).await
+        }
+        Body::Put {
+            anchor_key,
+            path,
+            size: _,
+            basis,
+        } => file_grant(hub, data_port, &request, anchor_key, path, *basis, false).await,
     }
 }
 
@@ -339,12 +368,14 @@ async fn grant(
         token,
         Permit {
             dir,
-            client_sends,
-            delete,
-            update_only,
             anchor_key: key,
             client_id: request.client_id.clone(),
-            ignore,
+            kind: JobKind::Reflect {
+                client_sends,
+                delete,
+                update_only,
+                ignore,
+            },
             guard,
         },
     );
@@ -390,6 +421,242 @@ async fn ensure_anchor(hub: &SharedHub, key: &str, path: &str, user: &str, share
     save_anchors(&locked, &sync_root)
 }
 
+fn safe_rel(path: &str) -> Result<PathBuf, String> {
+    if path.contains('\0') || path.starts_with('/') || path.starts_with('\\') {
+        return Err("bad path".into());
+    }
+    let rel = Path::new(path);
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                if name == ".sinkd" || name.contains(".sinkd-conflict-") || name == "." || name == ".." {
+                    return Err("bad path".into());
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err("bad path".into()),
+        }
+    }
+    Ok(rel.to_path_buf())
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    Some((meta.len(), mtime))
+}
+
+async fn list_anchors(hub: &SharedHub, request: &Request) -> Reply {
+    let locked = hub.lock().await;
+    if let Err(message) = auth(&locked, request) {
+        return Reply::Failed { message };
+    }
+    let mut anchors: Vec<AnchorInfo> = locked
+        .anchors
+        .iter()
+        .map(|(key, anchor)| AnchorInfo {
+            key: key.clone(),
+            path: anchor.path.clone(),
+            user: anchor.user.clone(),
+            share: anchor.share,
+            head: anchor.generation,
+        })
+        .collect();
+    anchors.sort_by(|a, b| a.key.cmp(&b.key));
+    Reply::Anchors(anchors)
+}
+
+async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &str) -> Reply {
+    let rel = match safe_rel(dir) {
+        Ok(rel) => rel,
+        Err(message) => return Reply::Failed { message },
+    };
+    let locked = hub.lock().await;
+    if let Err(message) = auth(&locked, request) {
+        return Reply::Failed { message };
+    }
+    let Some(anchor) = locked.anchors.get(anchor_key) else {
+        return Reply::Failed { message: "missing anchor".into() };
+    };
+    let root = locked.sync_root.join(anchor_key);
+    let folder = root.join(&rel);
+    let rules = Rules::load(&root, &[]);
+    let mut entries = Vec::new();
+    let Ok(read) = std::fs::read_dir(&folder) else {
+        return Reply::Listing { head: anchor.generation, entries };
+    };
+    for item in read.flatten() {
+        let Ok(kind) = item.file_type() else { continue };
+        let name = item.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.contains(".sinkd-conflict-") {
+            continue;
+        }
+        let child = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+        let is_dir = kind.is_dir();
+        if rules.ignored(&child, is_dir) {
+            continue;
+        }
+        let meta = item.metadata().ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        entries.push(EntryInfo {
+            name,
+            dir: is_dir,
+            size: meta.map_or(0, |m| m.len()),
+            mtime,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Reply::Listing { head: anchor.generation, entries }
+}
+
+async fn file_grant(
+    hub: &SharedHub,
+    data_port: u16,
+    request: &Request,
+    anchor_key: &str,
+    path: &str,
+    basis: Option<(u64, i64)>,
+    send: bool,
+) -> Reply {
+    let rel = match safe_rel(path) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel,
+        _ => return Reply::Failed { message: "bad path".into() },
+    };
+    let lock = {
+        let locked = hub.lock().await;
+        if let Err(message) = auth(&locked, request) {
+            return Reply::Failed { message };
+        }
+        let Some(anchor) = locked.anchors.get(anchor_key) else {
+            return Reply::Failed { message: "missing anchor".into() };
+        };
+        Arc::clone(&anchor.lock)
+    };
+    let guard = lock.lock_owned().await;
+    let mut locked = hub.lock().await;
+    let Some(anchor) = locked.anchors.get(anchor_key) else {
+        return Reply::Failed { message: "missing anchor".into() };
+    };
+    let file = locked.sync_root.join(anchor_key).join(&rel);
+    let stamp = file_stamp(&file);
+    if !send {
+        if let Some(basis) = basis {
+            if stamp != Some(basis) {
+                return Reply::Behind { head: anchor.generation };
+            }
+        }
+    } else if stamp.is_none() {
+        return Reply::Failed { message: "missing file".into() };
+    }
+    let (size, mtime) = stamp.unwrap_or((0, 0));
+    let Ok(token) = random_bytes::<16>() else {
+        return Reply::Failed { message: "token entropy failed".into() };
+    };
+    let dir = locked.sync_root.join(anchor_key);
+    locked.permits.insert(
+        token,
+        Permit {
+            dir,
+            anchor_key: anchor_key.to_string(),
+            client_id: request.client_id.clone(),
+            kind: if send {
+                JobKind::Send { rel, size, _mtime: mtime }
+            } else {
+                JobKind::Receive { rel, basis }
+            },
+            guard,
+        },
+    );
+    drop(locked);
+    let hub = Arc::clone(hub);
+    let expire = token;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        if hub.lock().await.permits.remove(&expire).is_some() {
+            log::info!("grant expired");
+        }
+    });
+    Reply::FileGrant { data_port, token, size, mtime }
+}
+
+async fn transfer_file(
+    mut sock: std::net::TcpStream,
+    hub: &SharedHub,
+    session: &zenoh::Session,
+    server_id: &str,
+    dir: PathBuf,
+    anchor_key: String,
+    client_id: String,
+    kind: JobKind,
+    guard: OwnedMutexGuard<()>,
+) -> Result<(), String> {
+    match kind {
+        JobKind::Send { rel, size, _mtime: _ } => {
+            let bytes = std::fs::read(dir.join(rel)).map_err(|e| e.to_string())?;
+            let len = u64::try_from(bytes.len()).map_err(|_| "file too large".to_string())?;
+            if len != size {
+                return Err("file changed".into());
+            }
+            std::io::Write::write_all(&mut sock, &len.to_be_bytes()).map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut sock, &bytes).map_err(|e| e.to_string())?;
+        }
+        JobKind::Receive { rel, basis } => {
+            let mut len_buf = [0u8; 8];
+            std::io::Read::read_exact(&mut sock, &mut len_buf).map_err(|e| e.to_string())?;
+            let len = u64::from_be_bytes(len_buf);
+            if len > 512 * 1024 * 1024 {
+                return Err("file too large".into());
+            }
+            let mut bytes = vec![0u8; usize::try_from(len).map_err(|_| "file too large".to_string())?];
+            std::io::Read::read_exact(&mut sock, &mut bytes).map_err(|e| e.to_string())?;
+            let dest = dir.join(&rel);
+            let tmp = dest.with_extension("sinkd-tmp");
+            std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+            {
+                let locked = hub.lock().await;
+                let file = locked.sync_root.join(&anchor_key).join(&rel);
+                if let Some(basis) = basis {
+                    if file_stamp(&file) != Some(basis) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err("basis moved".into());
+                    }
+                }
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+            let (head, sync_root) = {
+                let mut locked = hub.lock().await;
+                let anchor = locked.anchors.get_mut(&anchor_key).ok_or("missing anchor")?;
+                anchor.generation = anchor.generation.saturating_add(1);
+                (anchor.generation, locked.sync_root.clone())
+            };
+            save_anchors(&*hub.lock().await, &sync_root)?;
+            let event = HeadEvent { anchor_key: anchor_key.clone(), head, writer: client_id };
+            session
+                .put(event_key(server_id, &anchor_key), encode(&event)?)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        JobKind::Reflect { .. } => return Err("not a file grant".into()),
+    }
+    drop(guard);
+    Ok(())
+}
+
 async fn handle_data(sock: TcpStream, hub: &SharedHub, session: &zenoh::Session, server_id: &str) -> Result<(), String> {
     let mut std_sock = sock.into_std().map_err(|e| e.to_string())?;
     std_sock.set_nonblocking(false).map_err(|e| e.to_string())?;
@@ -406,14 +673,23 @@ async fn handle_data(sock: TcpStream, hub: &SharedHub, session: &zenoh::Session,
         .ok_or_else(|| "unknown or expired token".to_string())?;
     let Permit {
         dir,
+        anchor_key,
+        client_id,
+        kind,
+        guard,
+    } = permit;
+    if !matches!(kind, JobKind::Reflect { .. }) {
+        return transfer_file(std_sock, hub, session, server_id, dir, anchor_key, client_id, kind, guard).await;
+    }
+    let JobKind::Reflect {
         client_sends,
         delete,
         update_only,
-        anchor_key,
-        client_id,
         ignore,
-        guard,
-    } = permit;
+    } = kind
+    else {
+        unreachable!();
+    };
     let side = if client_sends { Side::Receive } else { Side::Send };
     let opts = Opts { delete, update_only };
     let rules = Rules::load(&dir, &ignore);
@@ -519,6 +795,21 @@ fn send_notify(sock: &std::os::unix::net::UnixDatagram, addr: &str, msg: &[u8]) 
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "abstract socket"));
     }
     sock.send_to(msg, std::path::Path::new(addr))
+}
+
+#[cfg(test)]
+mod path_test {
+    use super::safe_rel;
+
+    #[test]
+    fn rejects_escape_and_hidden_sinkd_paths() {
+        assert!(safe_rel("notes.md").is_ok());
+        assert!(safe_rel("photos/reef.png").is_ok());
+        assert!(safe_rel("../secret").is_err());
+        assert!(safe_rel("/etc/passwd").is_err());
+        assert!(safe_rel(".sinkd/anchors.toml").is_err());
+        assert!(safe_rel("notes.md.sinkd-conflict-phone-1").is_err());
+    }
 }
 
 #[cfg(test)]

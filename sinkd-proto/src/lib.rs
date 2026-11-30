@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
+pub const MIN_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -33,6 +34,21 @@ pub enum Body {
         #[serde(default)]
         ignore: Vec<String>,
     },
+    Anchors,
+    List {
+        anchor_key: String,
+        dir: String,
+    },
+    Fetch {
+        anchor_key: String,
+        path: String,
+    },
+    Put {
+        anchor_key: String,
+        path: String,
+        size: u64,
+        basis: Option<(u64, i64)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +67,34 @@ pub enum Reply {
     Failed {
         message: String,
     },
+    Anchors(Vec<AnchorInfo>),
+    Listing {
+        head: u64,
+        entries: Vec<EntryInfo>,
+    },
+    FileGrant {
+        data_port: u16,
+        token: [u8; 16],
+        size: u64,
+        mtime: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorInfo {
+    pub key: String,
+    pub path: String,
+    pub user: String,
+    pub share: bool,
+    pub head: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryInfo {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
