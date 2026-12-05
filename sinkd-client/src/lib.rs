@@ -1,5 +1,6 @@
 //! Watches anchors, asks the server for a token, and runs libreflect on a TCP socket.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,13 +8,16 @@ use std::time::Duration;
 
 use notify::RecursiveMode;
 use notify_debouncer_full::new_debouncer;
-use sinkd_core::{
-    anchor_id, anchor_key, ensure_client_id, hostname, load_client_bundle, manifest_path, open_session,
-    preserve, read_basis, save_client_bundle, serve, socket_path, user_name, write_basis, Role,
-    Watch,
-};
 use sinkd_core::ClientSettings;
-use sinkd_proto::{decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, VERSION};
+use sinkd_core::{
+    anchor_id, anchor_key, config_dir, ensure_client_id, hostname, load_client_bundle,
+    manifest_path, open_session, preserve, read_basis, remembered_host, save_client_bundle, serve,
+    socket_path, user_name, write_basis, Role, Watch,
+};
+use sinkd_proto::{
+    decode, encode, events_selector, rpc_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
+    Request, VERSION,
+};
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -38,7 +42,9 @@ pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> 
         eprint!("code from the server: ");
         let line = tokio::task::spawn_blocking(|| {
             let mut line = String::new();
-            std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
             Ok::<String, String>(line)
         })
         .await
@@ -196,7 +202,9 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
 }
 
 fn ignored_event(watch: &Watch, path: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(&watch.path) else { return false };
+    let Ok(rel) = path.strip_prefix(&watch.path) else {
+        return false;
+    };
     let rel = rel.to_string_lossy().replace('\\', "/");
     if rel.is_empty() {
         return false;
@@ -214,7 +222,11 @@ fn watch_for(watches: &[Watch], path: &Path) -> Option<Watch> {
 }
 
 fn key_of(watch: &Watch) -> String {
-    anchor_key(&user_name(), &anchor_id(&watch.path.to_string_lossy()), watch.share)
+    anchor_key(
+        &user_name(),
+        &anchor_id(&watch.path.to_string_lossy()),
+        watch.share,
+    )
 }
 
 async fn sync_anchor(
@@ -237,7 +249,10 @@ async fn sync_anchor(
     )
     .is_empty();
     if read_basis(&settings.state_dir, &key).is_none() {
-        pull(session, rpc, settings, client_id, secret, watch, false, true, applying).await?;
+        pull(
+            session, rpc, settings, client_id, secret, watch, false, true, applying,
+        )
+        .await?;
     }
     let still_dirty = !sinkd_core::dirty_with(
         &watch.path,
@@ -263,15 +278,38 @@ async fn sync_anchor(
         },
     };
     match rpc_call(session, rpc, &request).await? {
-        Reply::Granted { data_port, token, head, client_sends, delete, update_only } => {
-            transfer(settings, data_port, token, watch, client_sends, delete, update_only, applying).await?;
+        Reply::Granted {
+            data_port,
+            token,
+            head,
+            client_sends,
+            delete,
+            update_only,
+        } => {
+            transfer(
+                settings,
+                data_port,
+                token,
+                watch,
+                client_sends,
+                delete,
+                update_only,
+                applying,
+            )
+            .await?;
             write_basis(&settings.state_dir, &key, head.saturating_add(1))?;
-            let scanned = sinkd_core::scan_with(&watch.path, &sinkd_core::Rules::load(&watch.path, &watch.ignore));
+            let scanned = sinkd_core::scan_with(
+                &watch.path,
+                &sinkd_core::Rules::load(&watch.path, &watch.ignore),
+            );
             sinkd_core::manifest::store(&manifest_path(&settings.state_dir, &key), &scanned)?;
             Ok(())
         }
         Reply::Behind { head } => {
-            log::info!("{} is behind {head}; keeping local edits aside", watch.path.display());
+            log::info!(
+                "{} is behind {head}; keeping local edits aside",
+                watch.path.display()
+            );
             let manifest = sinkd_core::manifest::load(&manifest_path(&settings.state_dir, &key));
             let dirty = sinkd_core::dirty_with(
                 &watch.path,
@@ -287,7 +325,10 @@ async fn sync_anchor(
             for path in &saved {
                 log::warn!("kept {}", path.display());
             }
-            pull(session, rpc, settings, client_id, secret, watch, true, false, applying).await?;
+            pull(
+                session, rpc, settings, client_id, secret, watch, true, false, applying,
+            )
+            .await?;
             Ok(())
         }
         Reply::Failed { message } => Err(message),
@@ -323,11 +364,31 @@ async fn pull(
         },
     };
     match rpc_call(session, rpc, &request).await? {
-        Reply::Granted { data_port, token, head, client_sends, delete, update_only } => {
-            transfer(settings, data_port, token, watch, client_sends, delete, update_only, applying).await?;
+        Reply::Granted {
+            data_port,
+            token,
+            head,
+            client_sends,
+            delete,
+            update_only,
+        } => {
+            transfer(
+                settings,
+                data_port,
+                token,
+                watch,
+                client_sends,
+                delete,
+                update_only,
+                applying,
+            )
+            .await?;
             let key = key_of(watch);
             write_basis(&settings.state_dir, &key, head)?;
-            let scanned = sinkd_core::scan_with(&watch.path, &sinkd_core::Rules::load(&watch.path, &watch.ignore));
+            let scanned = sinkd_core::scan_with(
+                &watch.path,
+                &sinkd_core::Rules::load(&watch.path, &watch.ignore),
+            );
             sinkd_core::manifest::store(&manifest_path(&settings.state_dir, &key), &scanned)?;
             Ok(())
         }
@@ -354,13 +415,28 @@ async fn transfer(
     let rules = sinkd_core::Rules::load(&watch.path, &watch.ignore);
     applying.store(true, Ordering::Relaxed);
     let result = tokio::task::spawn_blocking(move || {
-        let sock = std::net::TcpStream::connect((host.as_str(), data_port)).map_err(|e| e.to_string())?;
+        let sock =
+            std::net::TcpStream::connect((host.as_str(), data_port)).map_err(|e| e.to_string())?;
         let _ = sock.set_nodelay(true);
         let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
         std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
-        let side = if client_sends { Side::Send } else { Side::Receive };
-        sync_socket(&sock, side, &dir, Opts { delete, update_only }, rules).map(|_| ())
+        let side = if client_sends {
+            Side::Send
+        } else {
+            Side::Receive
+        };
+        sync_socket(
+            &sock,
+            side,
+            &dir,
+            Opts {
+                delete,
+                update_only,
+            },
+            rules,
+        )
+        .map(|_| ())
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -371,8 +447,7 @@ async fn transfer(
 fn prepare(watches: &[Watch], config: &Path) -> Result<Vec<Watch>, String> {
     let mut out = Vec::new();
     for watch in watches {
-        std::fs::create_dir_all(&watch.path)
-            .map_err(|e| anchor_io_err(&watch.path, e, config))?;
+        std::fs::create_dir_all(&watch.path).map_err(|e| anchor_io_err(&watch.path, e, config))?;
         let path = watch
             .path
             .canonicalize()
@@ -439,7 +514,9 @@ async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
 
 async fn write_frame(sock: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
     let len = u32::try_from(bytes.len()).map_err(|_| "frame too large".to_string())?;
-    sock.write_all(&len.to_be_bytes()).await.map_err(|e| e.to_string())?;
+    sock.write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     sock.write_all(bytes).await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -450,4 +527,142 @@ pub fn stop_running(runtime: &Path) -> Result<(), String> {
 
 pub fn reload_running(runtime: &Path) -> Result<(), String> {
     sinkd_core::notify(&socket_path(runtime, "sinkd.sock"), "reload")
+}
+
+/// One hub query. No anchor key lists anchors. A key lists that directory (`dir` empty is the root).
+///
+/// shortcut: fields are split on tabs, so a path or name that contains a tab will not round-trip.
+pub async fn list(
+    config: Option<&Path>,
+    state: &Path,
+    server_override: Option<String>,
+    anchor_key: Option<String>,
+    dir: Option<String>,
+) -> Result<String, String> {
+    if anchor_key.is_none() && dir.is_some() {
+        return Err("dir requires an anchor key".into());
+    }
+    let (server, port) = list_endpoint(config, state, server_override)?;
+    let bundle = load_client_bundle(state)?;
+    let session = open_session(
+        &bundle.ca_pem,
+        &bundle.cert_pem,
+        &bundle.key_pem,
+        Role::Client {
+            host: &server,
+            port,
+        },
+    )
+    .await?;
+    let request = Request {
+        version: VERSION,
+        client_id: bundle.id,
+        secret: bundle.secret,
+        body: match &anchor_key {
+            None => Body::Anchors,
+            Some(key) => Body::List {
+                anchor_key: key.clone(),
+                dir: dir.unwrap_or_default(),
+            },
+        },
+    };
+    let reply = rpc_call(&session, &rpc_key(&bundle.server_id), &request).await?;
+    let _ = session.close().await;
+    match (anchor_key.is_some(), reply) {
+        (false, Reply::Anchors(anchors)) => Ok(format_anchors(&anchors)),
+        (true, Reply::Listing { head, entries }) => Ok(format_listing(head, &entries)),
+        (_, Reply::Failed { message }) => Err(message),
+        _ => Err("unexpected reply".into()),
+    }
+}
+
+fn list_endpoint(
+    config: Option<&Path>,
+    state: &Path,
+    server_override: Option<String>,
+) -> Result<(String, u16), String> {
+    #[derive(serde::Deserialize, Default)]
+    struct File {
+        server: Option<String>,
+        zenoh_port: Option<u16>,
+    }
+    let path = config.map_or_else(|| config_dir().join("client.toml"), PathBuf::from);
+    let file = if path.exists() {
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        toml::from_str::<File>(&text).map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        File::default()
+    };
+    let server = server_override
+        .or(file.server)
+        .or_else(|| remembered_host(state))
+        .ok_or_else(|| {
+            "no server set; pass --server, set it in client.toml, or run `sinkd pair <host>`"
+                .to_string()
+        })?;
+    Ok((server, file.zenoh_port.unwrap_or(7447)))
+}
+
+fn format_anchors(anchors: &[AnchorInfo]) -> String {
+    let mut out = String::new();
+    for anchor in anchors {
+        let share = u8::from(anchor.share);
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{share}\t{}",
+            anchor.key, anchor.path, anchor.user, anchor.head
+        );
+    }
+    out
+}
+
+fn format_listing(head: u64, entries: &[EntryInfo]) -> String {
+    let mut out = format!("head\t{head}\n");
+    for entry in entries {
+        let kind = if entry.dir { "dir" } else { "file" };
+        let _ = writeln!(
+            out,
+            "{kind}\t{}\t{}\t{}",
+            entry.name, entry.size, entry.mtime
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod list_format {
+    use sinkd_proto::{AnchorInfo, EntryInfo};
+
+    use super::{format_anchors, format_listing};
+
+    #[test]
+    fn anchors_and_a_directory_are_tab_lines() {
+        let anchors = format_anchors(&[AnchorInfo {
+            key: "tony/abc".into(),
+            path: "/data/notes".into(),
+            user: "tony".into(),
+            share: false,
+            head: 3,
+        }]);
+        assert_eq!(anchors, "tony/abc\t/data/notes\ttony\t0\t3\n");
+        let listing = format_listing(
+            9,
+            &[
+                EntryInfo {
+                    name: "photos".into(),
+                    dir: true,
+                    size: 0,
+                    mtime: 10,
+                },
+                EntryInfo {
+                    name: "a.txt".into(),
+                    dir: false,
+                    size: 4,
+                    mtime: 11,
+                },
+            ],
+        );
+        assert_eq!(listing, "head\t9\ndir\tphotos\t0\t10\nfile\ta.txt\t4\t11\n");
+    }
 }

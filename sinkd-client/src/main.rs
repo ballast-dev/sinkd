@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use sinkd_client::{load_client, pair, reload_running, run, stop_running, ClientOverrides};
+use sinkd_client::{list, load_client, pair, reload_running, run, stop_running, ClientOverrides};
 use sinkd_core::{expand, runtime_dir, state_dir};
 use sinkd_reflect::{sync_ssh, Opts};
 
@@ -44,6 +44,11 @@ enum Cmd {
     },
     Stop,
     Reload,
+    /// List hub anchors, or one directory. `dir` is relative; empty is the anchor root.
+    Ls {
+        anchor_key: Option<String>,
+        dir: Option<String>,
+    },
     /// One-shot copy over SSH using libreflect. `remote` is user@host:/path/.
     Ssh {
         remote: String,
@@ -55,7 +60,9 @@ enum Cmd {
 }
 
 fn unpaired(err: &str) -> bool {
-    err.starts_with("no server set") || err.contains("not paired yet") || err.starts_with("no anchors")
+    err.starts_with("no server set")
+        || err.contains("not paired yet")
+        || err.starts_with("no anchors")
 }
 
 // true to try again, false when the operator hits Ctrl-C.
@@ -73,20 +80,56 @@ fn main() -> ExitCode {
     let runtime = cli.runtime_dir.clone().unwrap_or_else(runtime_dir);
     let state = cli.state_dir.clone().unwrap_or_else(|| state_dir("sinkd"));
     let result = match cli.cmd {
-        Some(Cmd::Pair { host, code, pair_port }) => {
+        Some(Cmd::Pair {
+            host,
+            code,
+            pair_port,
+        }) => {
             let port = pair_port.unwrap_or(7449);
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             rt.block_on(pair(&state, &host, port, code))
         }
         Some(Cmd::Stop) => stop_running(&runtime),
         Some(Cmd::Reload) => reload_running(&runtime),
-        Some(Cmd::Ssh { remote, anchor, delete }) => {
+        Some(Cmd::Ls { anchor_key, dir }) => {
+            let rt = tokio::runtime::Runtime::new().expect("runtime");
+            rt.block_on(list(
+                cli.config.as_deref(),
+                &state,
+                cli.server.clone(),
+                anchor_key,
+                dir,
+            ))
+            .map(|text| print!("{text}"))
+        }
+        Some(Cmd::Ssh {
+            remote,
+            anchor,
+            delete,
+        }) => {
             let rules = sinkd_core::Rules::load(&anchor, &[]);
-            sync_ssh(&anchor, &remote, Opts { delete, update_only: false }, rules).map(|_| ())
+            sync_ssh(
+                &anchor,
+                &remote,
+                Opts {
+                    delete,
+                    update_only: false,
+                },
+                rules,
+            )
+            .map(|_| ())
         }
         None => {
-            let anchors: Vec<_> = cli.anchor.iter().map(|p| expand(&p.to_string_lossy())).collect();
-            let shares: Vec<_> = cli.share.iter().map(|p| expand(&p.to_string_lossy())).collect();
+            let anchors: Vec<_> = cli
+                .anchor
+                .iter()
+                .map(|p| expand(&p.to_string_lossy()))
+                .collect();
+            let shares: Vec<_> = cli
+                .share
+                .iter()
+                .map(|p| expand(&p.to_string_lossy()))
+                .collect();
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             rt.block_on(async {
                 loop {

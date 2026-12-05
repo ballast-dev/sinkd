@@ -28,8 +28,10 @@ notify = "8"
 notify-debouncer-full = "0.5"
 sinkd-core = { path = "../sinkd-core" }
 sinkd-proto = { path = "../sinkd-proto" }
+serde.workspace = true
 sinkd-reflect = { path = "../sinkd-reflect" }
 tokio.workspace = true
+toml.workspace = true
 zenoh.workspace = true
 
 [lints]

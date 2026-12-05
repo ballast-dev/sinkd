@@ -2797,10 +2797,12 @@ dependencies = [
  "log",
  "notify",
  "notify-debouncer-full",
+ "serde",
  "sinkd-core",
  "sinkd-proto",
  "sinkd-reflect",
  "tokio",
+ "toml",
  "zenoh",
 ]
 
