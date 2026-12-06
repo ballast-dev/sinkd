@@ -129,12 +129,15 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     let mut rescan = tokio::time::interval(Duration::from_secs(30));
     rescan.tick().await;
 
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("sigterm: {e}"))?;
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() { break; }
             }
             _ = tokio::signal::ctrl_c() => { let _ = stop_tx.send(true); }
+            _ = terminate.recv() => { let _ = stop_tx.send(true); }
             _ = reload_rx.recv() => {
                 log::info!("reload is not wired to a new config yet; restart to pick up anchors");
             }
@@ -285,6 +288,7 @@ async fn sync_anchor(
             client_sends,
             delete,
             update_only,
+            dir: _,
         } => {
             transfer(
                 settings,
@@ -332,9 +336,7 @@ async fn sync_anchor(
             Ok(())
         }
         Reply::Failed { message } => Err(message),
-        Reply::Anchors(_) | Reply::Listing { .. } | Reply::FileGrant { .. } => {
-            Err("unexpected reply on sync".into())
-        }
+        Reply::Anchors(_) | Reply::Listing { .. } => Err("unexpected reply on sync".into()),
     }
 }
 
@@ -371,6 +373,7 @@ async fn pull(
             client_sends,
             delete,
             update_only,
+            dir: _,
         } => {
             transfer(
                 settings,
@@ -394,9 +397,7 @@ async fn pull(
         }
         Reply::Behind { head } => Err(format!("unexpected behind {head} on pull")),
         Reply::Failed { message } => Err(message),
-        Reply::Anchors(_) | Reply::Listing { .. } | Reply::FileGrant { .. } => {
-            Err("unexpected reply on sync".into())
-        }
+        Reply::Anchors(_) | Reply::Listing { .. } => Err("unexpected reply on sync".into()),
     }
 }
 
@@ -435,6 +436,7 @@ async fn transfer(
                 update_only,
             },
             rules,
+            None,
         )
         .map(|_| ())
     })
@@ -576,6 +578,131 @@ pub async fn list(
     }
 }
 
+/// Copy one file or directory from an anchor into `out`. A directory's contents become `out`.
+///
+/// `progress` may run on a libreflect thread. It is given bytes transferred and the total.
+pub async fn get(
+    config: Option<&Path>,
+    state: &Path,
+    server_override: Option<String>,
+    anchor_key: String,
+    path: String,
+    out: &Path,
+    progress: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<sinkd_reflect::Stats, String> {
+    if out.exists() {
+        return Err(format!("{} already exists", out.display()));
+    }
+    let (server, port) = list_endpoint(config, state, server_override)?;
+    let bundle = load_client_bundle(state)?;
+    let session = open_session(
+        &bundle.ca_pem,
+        &bundle.cert_pem,
+        &bundle.key_pem,
+        Role::Client {
+            host: &server,
+            port,
+        },
+    )
+    .await?;
+    let request = Request {
+        version: VERSION,
+        client_id: bundle.id,
+        secret: bundle.secret,
+        body: Body::Get { anchor_key, path },
+    };
+    let reply = rpc_call(&session, &rpc_key(&bundle.server_id), &request).await?;
+    let _ = session.close().await;
+    let (data_port, token, dir) = match reply {
+        Reply::Granted {
+            data_port,
+            token,
+            dir,
+            client_sends,
+            ..
+        } => {
+            if client_sends {
+                return Err("hub asked the client to send".into());
+            }
+            (data_port, token, dir)
+        }
+        Reply::Failed { message } => return Err(message),
+        _ => return Err("unexpected reply".into()),
+    };
+    let staging = staging_for(out)?;
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    }
+    std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let out = out.to_path_buf();
+    let host = server;
+    let result = tokio::task::spawn_blocking(move || {
+        let copied = (|| {
+            let sock = std::net::TcpStream::connect((host.as_str(), data_port))
+                .map_err(|e| e.to_string())?;
+            let _ = sock.set_nodelay(true);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
+            std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
+            let stats = sync_socket(
+                &sock,
+                Side::Receive,
+                &staging,
+                Opts::default(),
+                sinkd_core::Rules::default(),
+                Some(Box::new(progress)),
+            )?;
+            place_download(&staging, &out, dir)?;
+            Ok(stats)
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        copied
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    result
+}
+
+fn staging_for(out: &Path) -> Result<PathBuf, String> {
+    let name = out
+        .file_name()
+        .ok_or_else(|| format!("{} has no name", out.display()))?;
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok(parent.join(format!(".{}.sinkd-part", name.to_string_lossy())))
+}
+
+/// A file download is one entry, moved to `out`. A directory download is the staging directory itself.
+pub fn place_download(staging: &Path, out: &Path, dir: bool) -> Result<(), String> {
+    if out.exists() {
+        return Err(format!("{} already exists", out.display()));
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    if dir {
+        return std::fs::rename(staging, out).map_err(|e| format!("{}: {e}", out.display()));
+    }
+    let mut found = None;
+    for entry in std::fs::read_dir(staging).map_err(|e| format!("{}: {e}", staging.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if found.is_some() {
+            return Err("hub sent more than one file".into());
+        }
+        found = Some(entry.path());
+    }
+    let found = found.ok_or_else(|| "hub sent no file".to_string())?;
+    std::fs::rename(&found, out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let _ = std::fs::remove_dir_all(staging);
+    Ok(())
+}
+
 fn list_endpoint(
     config: Option<&Path>,
     state: &Path,
@@ -664,5 +791,34 @@ mod list_format {
             ],
         );
         assert_eq!(listing, "head\t9\ndir\tphotos\t0\t10\nfile\ta.txt\t4\t11\n");
+    }
+}
+
+#[cfg(test)]
+mod place {
+    use std::fs;
+
+    use super::place_download;
+
+    #[test]
+    fn a_file_is_renamed_and_a_directory_is_the_staging_dir() {
+        let tmp = std::env::temp_dir().join(format!("sinkd-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let staging = tmp.join("stage");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("note.txt"), "hi").unwrap();
+        let out = tmp.join("saved.txt");
+        place_download(&staging, &out, false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"hi");
+        assert!(!staging.exists());
+
+        let staging = tmp.join("dir-stage");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("a.txt"), "a").unwrap();
+        let out = tmp.join("pics");
+        place_download(&staging, &out, true).unwrap();
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"a");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

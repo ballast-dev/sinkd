@@ -78,6 +78,7 @@ package() {
   install -Dm644 "$ROOT/sinkd-cfg/client.toml" "\${pkgdir}/etc/skel/.config/sinkd/client.toml"
   install -Dm644 "$ROOT/pkg/systemd/sinkd-srv.service" "\${pkgdir}/usr/lib/systemd/system/sinkd-srv.service"
   install -Dm644 "$ROOT/pkg/systemd/sinkd@.service" "\${pkgdir}/usr/lib/systemd/system/sinkd@.service"
+  install -Dm644 "$ROOT/pkg/systemd/user/sinkd.service" "\${pkgdir}/usr/lib/systemd/user/sinkd.service"
   install -Dm644 "$ROOT/pkg/sysusers.d/sinkd.conf" "\${pkgdir}/usr/lib/sysusers.d/sinkd.conf"
   install -Dm644 "$ROOT/pkg/tmpfiles.d/sinkd.conf" "\${pkgdir}/usr/lib/tmpfiles.d/sinkd.conf"
   install -Dm644 "$ROOT/pkg/man/sinkd.1" "\${pkgdir}/usr/share/man/man1/sinkd.1"

@@ -5,7 +5,9 @@ pub fn home() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from).join("sinkd")
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(|| home().join(".config"), PathBuf::from)
+        .join("sinkd")
 }
 
 pub fn state_dir(app: &str) -> PathBuf {
@@ -19,6 +21,21 @@ pub fn state_dir(app: &str) -> PathBuf {
 
 pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// `::1` and `[::1]` both become `::1`.
+pub fn bare_host(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+/// `host:port`, with brackets around an IPv6 address.
+pub fn host_port(host: &str, port: u16) -> String {
+    let host = bare_host(host);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 pub fn expand(path: &str) -> PathBuf {
@@ -132,6 +149,14 @@ mod tests {
     fn anchor_id_is_stable() {
         assert_eq!(anchor_id("/data/notes"), anchor_id("/data/notes"));
         assert_ne!(anchor_id("/data/notes"), anchor_id("/data/other"));
+    }
+
+    #[test]
+    fn host_port_brackets_ipv6_only() {
+        assert_eq!(host_port("127.0.0.1", 7447), "127.0.0.1:7447");
+        assert_eq!(host_port("::", 7447), "[::]:7447");
+        assert_eq!(host_port("[::1]", 7447), "[::1]:7447");
+        assert_eq!(host_port("hub.local", 1), "hub.local:1");
     }
 
     #[test]

@@ -338,3 +338,42 @@ fn two_clients_two_rules() {
         assert!(!hub.has(&format!("two-hidden-{i}.txt")), "c2 rules leaked\n{}", hub.logs(&[&c1, &c2]));
     }
 }
+
+#[test]
+fn get_copies_a_file_and_a_folder() {
+    let hub = Hub::start(17487, "474747");
+    let anchor = hub.dir("anchor");
+    let mut cli = hub.client("cli", &anchor, &[]);
+    cli.start();
+    write(&anchor.join("hello.txt"), "hello\n");
+    write(&anchor.join("pics/a.txt"), "pic\n");
+    hub.wait("push", &[&cli], || hub.has("hello.txt") && hub.has("a.txt"));
+    cli.stop();
+    let ls = Command::new(&cli.cli)
+        .args(&cli.args)
+        .arg("ls")
+        .output()
+        .unwrap();
+    assert!(ls.status.success(), "{}", String::from_utf8_lossy(&ls.stderr));
+    let key = String::from_utf8_lossy(&ls.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .split('\t')
+        .next()
+        .unwrap()
+        .to_string();
+    let file = hub.root.path().join("saved.txt");
+    let pics = hub.root.path().join("saved-pics");
+    for (path, out) in [("hello.txt", &file), ("pics", &pics)] {
+        let status = Command::new(&cli.cli)
+            .args(&cli.args)
+            .args(["get", &key, path, "--out"])
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(status.success(), "get {path} failed\n{}", hub.logs(&[&cli]));
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
+    assert_eq!(fs::read_to_string(pics.join("a.txt")).unwrap(), "pic\n");
+}

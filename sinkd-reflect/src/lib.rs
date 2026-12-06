@@ -61,7 +61,10 @@ fn explain(result: &sys::reflect_result, allowed: &[i32]) -> Result<(), String> 
         return Ok(());
     }
     if code == DEL_LIMIT {
-        return Err(format!("reflect: delete limit reached: {}", message_of(result)));
+        return Err(format!(
+            "reflect: delete limit reached: {}",
+            message_of(result)
+        ));
     }
     Err(format!("reflect {code}: {}", message_of(result)))
 }
@@ -75,7 +78,11 @@ pub struct Stats {
 
 fn stats_of(result: &sys::reflect_result) -> Stats {
     if result.stats.is_null() {
-        return Stats { files: 0, bytes: 0, deleted: 0 };
+        return Stats {
+            files: 0,
+            bytes: 0,
+            deleted: 0,
+        };
     }
     let stats = unsafe { &*result.stats };
     Stats {
@@ -99,6 +106,14 @@ pub enum Side {
     Receive,
 }
 
+extern "C" fn on_progress(user: *mut c_void, bytes: u64, total: u64) {
+    if user.is_null() {
+        return;
+    }
+    let cb = unsafe { &*(user as *const Box<dyn Fn(u64, u64) + Send + Sync>) };
+    cb(bytes, total);
+}
+
 extern "C" fn on_filter(user: *mut c_void, path: *const c_char, is_dir: i32) -> i32 {
     if path.is_null() {
         return 1;
@@ -113,7 +128,11 @@ extern "C" fn on_filter(user: *mut c_void, path: *const c_char, is_dir: i32) -> 
     }
     let rules = unsafe { &*(user as *const Rules) };
     // libreflect never descends an excluded directory, so one a later `!` reaches into must stay.
-    let keep = if is_dir != 0 { rules.descend(rel) } else { !rules.ignored(rel, false) };
+    let keep = if is_dir != 0 {
+        rules.descend(rel)
+    } else {
+        !rules.ignored(rel, false)
+    };
     i32::from(keep)
 }
 
@@ -123,6 +142,8 @@ pub struct Job {
     #[allow(dead_code)]
     kept: Vec<CString>,
     rules: Box<Rules>,
+    // The progress callback's pointer stays valid because this Box is not moved after it is armed.
+    progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
     ready: bool,
 }
 
@@ -132,6 +153,7 @@ impl Job {
             raw: sys::reflect_job { words: [0; 8] },
             kept: Vec::new(),
             rules: Box::new(rules),
+            progress: None,
             ready: false,
         }
     }
@@ -146,7 +168,9 @@ impl Job {
     }
 
     fn arm_callbacks(&mut self) -> Result<(), String> {
-        let user = std::ptr::from_ref::<Rules>(&self.rules).cast_mut().cast::<c_void>();
+        let user = std::ptr::from_ref::<Rules>(&self.rules)
+            .cast_mut()
+            .cast::<c_void>();
         explain(
             &unsafe { sys::reflect_job_set_filter(&raw mut self.raw, Some(on_filter), user) },
             &[OK, IDLE, RUNNING],
@@ -224,7 +248,8 @@ impl Job {
                 result
             }
             Side::Receive => {
-                let dst = CString::new(dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+                let dst =
+                    CString::new(dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
                 let result = unsafe {
                     sys::reflect_job_init_fd(
                         &raw mut job.raw,
@@ -245,6 +270,18 @@ impl Job {
         job.ready = true;
         job.arm_callbacks()?;
         Ok(job)
+    }
+
+    /// `reflect_job_set_progress`. The callback may run on a library thread.
+    pub fn on_progress(&mut self, cb: Box<dyn Fn(u64, u64) + Send + Sync>) -> Result<(), String> {
+        self.progress = Some(cb);
+        let user = std::ptr::from_ref(self.progress.as_ref().unwrap())
+            .cast_mut()
+            .cast();
+        explain(
+            &unsafe { sys::reflect_job_set_progress(&raw mut self.raw, Some(on_progress), user) },
+            &[OK, IDLE, RUNNING],
+        )
     }
 
     pub fn run(&mut self) -> Result<Stats, String> {
@@ -291,13 +328,20 @@ pub fn sync_socket(
     dir: &Path,
     options: Opts,
     rules: Rules,
+    progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
 ) -> Result<Stats, String> {
     let in_fd = socket.as_raw_fd();
     let out_fd = unsafe { libc::dup(in_fd) };
     if out_fd < 0 {
         return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
     }
-    let result = Job::open_fd(options, side, dir, in_fd, out_fd, rules).and_then(|mut job| job.run());
+    let result = (|| {
+        let mut job = Job::open_fd(options, side, dir, in_fd, out_fd, rules)?;
+        if let Some(progress) = progress {
+            job.on_progress(progress)?;
+        }
+        job.run()
+    })();
     unsafe { libc::close(out_fd) };
     result
 }
@@ -331,20 +375,67 @@ mod tests {
     }
 
     /// Sender pushes `src` into `dst` over loopback TCP, both jobs in this process.
-    fn fd_sync(src: &Path, dst: &Path, send_rules: Rules, recv_rules: Rules, delete: bool) -> (Stats, Stats) {
+    fn fd_sync(
+        src: &Path,
+        dst: &Path,
+        send_rules: Rules,
+        recv_rules: Rules,
+        delete: bool,
+    ) -> (Stats, Stats) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let opts = Opts { delete, update_only: false };
+        let opts = Opts {
+            delete,
+            update_only: false,
+        };
         let dst = dst.to_path_buf();
         let recv = thread::spawn(move || {
             let (sock, _) = listener.accept().unwrap();
-            sync_socket(&sock, Side::Receive, &dst, opts, recv_rules)
+            sync_socket(&sock, Side::Receive, &dst, opts, recv_rules, None)
         });
         let sock = TcpStream::connect(addr).unwrap();
-        let sent = sync_socket(&sock, Side::Send, src, opts, send_rules).expect("send");
+        let sent = sync_socket(&sock, Side::Send, src, opts, send_rules, None).expect("send");
         drop(sock);
         let got = recv.join().unwrap().expect("receive");
         (sent, got)
+    }
+
+    #[test]
+    fn fd_send_one_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        fs::write(&src, "abc").unwrap();
+        let dst = tmp.path().join("out");
+        fs::create_dir(&dst).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = Opts::default();
+        let recv_dst = dst.clone();
+        let recv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sync_socket(
+                &sock,
+                Side::Receive,
+                &recv_dst,
+                opts,
+                Rules::default(),
+                None,
+            )
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        // shortcut: libreflect 0.2.5 never calls this on an fd job. The hook is still armed.
+        sync_socket(
+            &sock,
+            Side::Send,
+            &src,
+            opts,
+            Rules::default(),
+            Some(Box::new(|_bytes, _total| {})),
+        )
+        .expect("send");
+        drop(sock);
+        recv.join().unwrap().expect("receive");
+        assert_eq!(fs::read(dst.join("note.txt")).unwrap(), b"abc");
     }
 
     #[test]
@@ -354,7 +445,16 @@ mod tests {
         let dst = tmp.path().join("dst");
         write(src.join("a.txt"), "hi");
         fs::create_dir_all(&dst).unwrap();
-        let stats = sync_paths(Opts { delete: true, ..Opts::default() }, &[&src], &dst, Rules::default()).unwrap();
+        let stats = sync_paths(
+            Opts {
+                delete: true,
+                ..Opts::default()
+            },
+            &[&src],
+            &dst,
+            Rules::default(),
+        )
+        .unwrap();
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"hi");
         assert!(stats.files >= 1);
     }
@@ -369,10 +469,22 @@ mod tests {
         write(dst.join("gone.txt"), "g");
         write(dst.join("build/x"), "x");
         let rules = rules(&src, &["build/"]);
-        let stats = sync_paths(Opts { delete: true, ..Opts::default() }, &[&src], &dst, rules).unwrap();
+        let stats = sync_paths(
+            Opts {
+                delete: true,
+                ..Opts::default()
+            },
+            &[&src],
+            &dst,
+            rules,
+        )
+        .unwrap();
         assert!(dst.join("keep.txt").exists());
         assert!(!dst.join("gone.txt").exists(), "dest-only file not deleted");
-        assert!(dst.join("build/x").exists(), "ignored dest file was deleted");
+        assert!(
+            dst.join("build/x").exists(),
+            "ignored dest file was deleted"
+        );
         assert!(!dst.join("build/y").exists(), "ignored src file was sent");
         assert!(stats.deleted >= 1);
     }
@@ -396,8 +508,14 @@ mod tests {
         );
         assert!(!dst.join("a.txt").exists(), "fd receiver did not delete");
         assert_eq!(fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "stay");
-        assert!(dst.join("node_modules/local.js").exists(), "receiver ignored file was deleted");
-        assert!(!dst.join("node_modules/pkg.js").exists(), "sender ignored file was sent");
+        assert!(
+            dst.join("node_modules/local.js").exists(),
+            "receiver ignored file was deleted"
+        );
+        assert!(
+            !dst.join("node_modules/pkg.js").exists(),
+            "sender ignored file was sent"
+        );
         assert!(got.deleted >= 1, "deleted stat: {got:?}");
     }
 
@@ -412,12 +530,33 @@ mod tests {
         write(dst.join("something/local.txt"), "mine");
         write(dst.join("something/thing/stale.txt"), "old");
         let rules = rules(&src, &["something/", "!something/thing/"]);
-        sync_paths(Opts { delete: true, ..Opts::default() }, &[&src], &dst, rules).unwrap();
+        sync_paths(
+            Opts {
+                delete: true,
+                ..Opts::default()
+            },
+            &[&src],
+            &dst,
+            rules,
+        )
+        .unwrap();
         assert!(dst.join("top.txt").exists());
-        assert!(dst.join("something/local.txt").exists(), "ignored dest file under descended dir deleted");
-        assert!(!dst.join("something/thing/stale.txt").exists(), "re-included stale file kept");
-        assert!(dst.join("something/thing/a.txt").exists(), "re-included child missing");
-        assert!(!dst.join("something/other/b.txt").exists(), "excluded sibling sent");
+        assert!(
+            dst.join("something/local.txt").exists(),
+            "ignored dest file under descended dir deleted"
+        );
+        assert!(
+            !dst.join("something/thing/stale.txt").exists(),
+            "re-included stale file kept"
+        );
+        assert!(
+            dst.join("something/thing/a.txt").exists(),
+            "re-included child missing"
+        );
+        assert!(
+            !dst.join("something/other/b.txt").exists(),
+            "excluded sibling sent"
+        );
     }
 
     #[test]
@@ -448,7 +587,10 @@ mod tests {
             let kept = if skip == "a" { "b" } else { "a" };
             assert!(!dst.join(skip).exists(), "{skip}/ leaked into its own job");
             for i in 0..50 {
-                assert!(dst.join(format!("{kept}/f{i}.txt")).exists(), "{kept}/f{i} missing in job {skip}");
+                assert!(
+                    dst.join(format!("{kept}/f{i}.txt")).exists(),
+                    "{kept}/f{i} missing in job {skip}"
+                );
             }
         }
     }

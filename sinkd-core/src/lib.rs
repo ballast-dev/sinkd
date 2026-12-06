@@ -12,12 +12,12 @@ pub use auth::{
     save_client_bundle, save_peer, secrets_eq, ClientBundle, ServerIdentity,
 };
 pub use control::{notify, serve, socket_path};
+pub use ignore::Rules;
 pub use manifest::{conflict_name, dirty, dirty_with, preserve, scan, scan_with, Manifest};
 pub use paths::{
-    anchor_id, anchor_key, config_dir, expand, hostname, random_bytes, runtime_dir, sanitize,
-    state_dir, user_name,
+    anchor_id, anchor_key, bare_host, config_dir, expand, host_port, hostname, random_bytes,
+    runtime_dir, sanitize, state_dir, user_name,
 };
-pub use ignore::Rules;
 pub use session::{open_session, Role};
 
 use std::path::{Path, PathBuf};
@@ -114,7 +114,10 @@ fn read_toml<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path) -> 
     toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn load_server(config: Option<&std::path::Path>, over: ServerOverrides) -> Result<ServerSettings, String> {
+pub fn load_server(
+    config: Option<&std::path::Path>,
+    over: ServerOverrides,
+) -> Result<ServerSettings, String> {
     let path = config.map_or_else(|| config_dir().join("server.toml"), PathBuf::from);
     let file = read_toml::<ServerFile>(&path)?;
     let sync_root = over
@@ -125,7 +128,7 @@ pub fn load_server(config: Option<&std::path::Path>, over: ServerOverrides) -> R
         sync_root,
         state_dir: over.state_dir.unwrap_or_else(|| state_dir("sinkd-srv")),
         runtime_dir: over.runtime_dir.unwrap_or_else(runtime_dir),
-        bind: over.bind.or(file.bind).unwrap_or_else(|| "0.0.0.0".to_string()),
+        bind: over.bind.or(file.bind).unwrap_or_else(|| "::".to_string()),
         zenoh_port: over.zenoh_port.or(file.zenoh_port).unwrap_or(7447),
         data_port: over.data_port.or(file.data_port).unwrap_or(7448),
         pair_port: over.pair_port.or(file.pair_port).unwrap_or(7449),
@@ -133,7 +136,10 @@ pub fn load_server(config: Option<&std::path::Path>, over: ServerOverrides) -> R
     })
 }
 
-pub fn load_client(config: Option<&std::path::Path>, over: ClientOverrides) -> Result<ClientSettings, String> {
+pub fn load_client(
+    config: Option<&std::path::Path>,
+    over: ClientOverrides,
+) -> Result<ClientSettings, String> {
     let path = config.map_or_else(|| config_dir().join("client.toml"), PathBuf::from);
     let file = read_toml::<ClientFile>(&path)?;
     let state = over.state_dir.clone().unwrap_or_else(|| state_dir("sinkd"));
@@ -143,7 +149,8 @@ pub fn load_client(config: Option<&std::path::Path>, over: ClientOverrides) -> R
         .or_else(|| file.server.clone())
         .or_else(|| remembered_host(&state))
         .ok_or_else(|| {
-            "no server set; pass --server, set it in client.toml, or run `sinkd pair <host>`".to_string()
+            "no server set; pass --server, set it in client.toml, or run `sinkd pair <host>`"
+                .to_string()
         })?;
     let watches = if over.anchors.is_empty() && over.shares.is_empty() {
         file_watches
@@ -153,14 +160,25 @@ pub fn load_client(config: Option<&std::path::Path>, over: ClientOverrides) -> R
             if let Some(watch) = watch_for_path(&file_watches, &path) {
                 out.push(watch);
             } else {
-                out.push(Watch { path, share: false, ignore: Vec::new() });
+                out.push(Watch {
+                    path,
+                    share: false,
+                    ignore: Vec::new(),
+                });
             }
         }
         for path in over.shares {
-            if let Some(watch) = file_watches.iter().find(|w| w.share && paths_match(&w.path, &path)) {
+            if let Some(watch) = file_watches
+                .iter()
+                .find(|w| w.share && paths_match(&w.path, &path))
+            {
                 out.push(watch.clone());
             } else {
-                out.push(Watch { path, share: true, ignore: Vec::new() });
+                out.push(Watch {
+                    path,
+                    share: true,
+                    ignore: Vec::new(),
+                });
             }
         }
         out
@@ -240,7 +258,11 @@ pub fn read_basis(state: &std::path::Path, anchor_key: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
-pub fn write_basis(state: &std::path::Path, anchor_key: &str, generation: u64) -> Result<(), String> {
+pub fn write_basis(
+    state: &std::path::Path,
+    anchor_key: &str,
+    generation: u64,
+) -> Result<(), String> {
     atomic_write(
         &state.join("basis").join(anchor_key),
         format!("{generation}\n").as_bytes(),

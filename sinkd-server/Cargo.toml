@@ -25,6 +25,7 @@ clap.workspace = true
 env_logger.workspace = true
 log.workspace = true
 serde.workspace = true
+socket2 = "0.5"
 sinkd-core = { path = "../sinkd-core" }
 sinkd-proto = { path = "../sinkd-proto" }
 sinkd-reflect = { path = "../sinkd-reflect" }

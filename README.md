@@ -48,7 +48,7 @@ That is the release build. The site is [sinkd.octoworks.dev](https://sinkd.octow
 
 **macOS:** `brew install --head ./pkg/brew/sinkd.rb` after `libreflect.a` is installed.
 
-systemd hub unit: `pkg/systemd/sinkd-srv.service`. systemd client template: `pkg/systemd/sinkd@.service` (`systemctl enable sinkd@tony`). Neither is enabled by the package. launchd plists are in `pkg/launchd/`.
+On a desktop, `systemctl --user enable --now sinkd` watches your folders and needs no root. `systemctl enable sinkd@tony` is the headless unit; its socket is `/run/sinkd-tony/sinkd.sock`. The hub unit is `pkg/systemd/sinkd-srv.service`. None of them are enabled by the package. launchd plists are in `pkg/launchd/`.
 
 ### Workspace
 

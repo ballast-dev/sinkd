@@ -2858,6 +2858,7 @@ dependencies = [
  "sinkd-core",
  "sinkd-proto",
  "sinkd-reflect",
+ "socket2 0.5.10",
  "tokio",
  "toml",
  "zenoh",

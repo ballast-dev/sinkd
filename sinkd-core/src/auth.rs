@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
 
-use crate::paths::{hex_decode, hex_encode, random_bytes};
 use crate::atomic_write;
+use crate::paths::{hex_decode, hex_encode, random_bytes};
 
 pub struct ServerIdentity {
     pub id: String,
@@ -40,7 +40,11 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn sign(name: &str, issuer: &Certificate, issuer_key: &KeyPair) -> Result<(String, String), String> {
+fn sign(
+    name: &str,
+    issuer: &Certificate,
+    issuer_key: &KeyPair,
+) -> Result<(String, String), String> {
     let key = KeyPair::generate().map_err(|e| e.to_string())?;
     let params = CertificateParams::new(vec![name.to_string()]).map_err(|e| e.to_string())?;
     let cert = params
@@ -68,7 +72,8 @@ pub fn ensure_server_identity(state: &Path) -> Result<ServerIdentity, String> {
     let id = hex_encode(&random_bytes::<16>()?);
     let ca_key = KeyPair::generate().map_err(|e| e.to_string())?;
     let ca_key_pem = ca_key.serialize_pem();
-    let mut ca_params = CertificateParams::new(vec!["sinkd-ca".to_string()]).map_err(|e| e.to_string())?;
+    let mut ca_params =
+        CertificateParams::new(vec!["sinkd-ca".to_string()]).map_err(|e| e.to_string())?;
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
     let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
@@ -86,7 +91,10 @@ pub fn ensure_server_identity(state: &Path) -> Result<ServerIdentity, String> {
     })
 }
 
-pub fn issue_client(state: &Path, client_id: &str) -> Result<(String, String, String, [u8; 32]), String> {
+pub fn issue_client(
+    state: &Path,
+    client_id: &str,
+) -> Result<(String, String, String, [u8; 32]), String> {
     let ca_pem = fs::read_to_string(state.join("ca.pem")).map_err(|e| e.to_string())?;
     let ca_key_pem = fs::read_to_string(state.join("ca.key")).map_err(|e| e.to_string())?;
     let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
@@ -113,7 +121,9 @@ pub fn load_peers(state: &Path) -> Result<HashMap<String, [u8; 32]>, String> {
         let Some(id) = parts.next() else { continue };
         let Some(secret) = parts.next() else { continue };
         let bytes = hex_decode(secret)?;
-        let secret: [u8; 32] = bytes.try_into().map_err(|_| "peer secret must be 32 bytes".to_string())?;
+        let secret: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "peer secret must be 32 bytes".to_string())?;
         peers.insert(id.to_string(), secret);
     }
     Ok(peers)
@@ -159,16 +169,21 @@ pub fn save_client_bundle(
     write_mode(&state.join("cert.pem"), cert_pem.as_bytes(), 0o644)?;
     write_mode(&state.join("key.pem"), key_pem.as_bytes(), 0o600)?;
     write_mode(&state.join("secret"), secret, 0o600)?;
-    atomic_write(&state.join("server_id"), format!("{server_id}\n").as_bytes())?;
-    atomic_write(&state.join("server_host"), format!("{server_host}\n").as_bytes())?;
+    atomic_write(
+        &state.join("server_id"),
+        format!("{server_id}\n").as_bytes(),
+    )?;
+    atomic_write(
+        &state.join("server_host"),
+        format!("{server_host}\n").as_bytes(),
+    )?;
     Ok(())
 }
 
 pub fn load_client_bundle(state: &Path) -> Result<ClientBundle, String> {
     let id = fs::read_to_string(state.join("id")).map_err(|e| format!("client id: {e}"))?;
-    let server_id = fs::read_to_string(state.join("server_id")).map_err(|_| {
-        "not paired yet; run `sinkd pair <host>`".to_string()
-    })?;
+    let server_id = fs::read_to_string(state.join("server_id"))
+        .map_err(|_| "not paired yet; run `sinkd pair <host>`".to_string())?;
     let secret_bytes = fs::read(state.join("secret")).map_err(|e| format!("secret: {e}"))?;
     let secret: [u8; 32] = secret_bytes
         .try_into()

@@ -27,7 +27,9 @@ pub fn scan_with(root: &Path, rules: &crate::Rules) -> Manifest {
 }
 
 fn walk(root: &Path, dir: &Path, rules: &crate::Rules, files: &mut BTreeMap<String, FileMeta>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -35,8 +37,12 @@ fn walk(root: &Path, dir: &Path, rules: &crate::Rules, files: &mut BTreeMap<Stri
         if name.contains(".sinkd-conflict-") {
             continue;
         }
-        let Ok(kind) = entry.file_type() else { continue };
-        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
         let rel = rel.to_string_lossy().replace('\\', "/");
         if kind.is_dir() {
             if rules.ignored(&rel, true) && !rules.descend(&rel) {
@@ -59,7 +65,10 @@ fn walk(root: &Path, dir: &Path, rules: &crate::Rules, files: &mut BTreeMap<Stri
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
         files.insert(
             rel,
-            FileMeta { size: meta.len(), mtime },
+            FileMeta {
+                size: meta.len(),
+                mtime,
+            },
         );
     }
 }
@@ -95,7 +104,12 @@ pub fn conflict_name(file_name: &str, host: &str, unix_secs: u64) -> String {
 /// Copy `rels` out of `root` into `dest_root`, keeping the relative path and
 /// appending the conflict suffix to the file name. The synced tree itself is
 /// left untouched so a later delete-pull cannot remove the copy.
-pub fn preserve(root: &Path, rels: &[String], host: &str, dest_root: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn preserve(
+    root: &Path,
+    rels: &[String],
+    host: &str,
+    dest_root: &Path,
+) -> Result<Vec<PathBuf>, String> {
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -105,10 +119,9 @@ pub fn preserve(root: &Path, rels: &[String], host: &str, dest_root: &Path) -> R
         if !src.is_file() {
             continue;
         }
-        let name = Path::new(rel).file_name().map_or_else(
-            || "file".to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        let name = Path::new(rel)
+            .file_name()
+            .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
         let parent = Path::new(rel).parent().unwrap_or(Path::new(""));
         let dest = dest_root.join(parent).join(conflict_name(&name, host, now));
         if let Some(dir) = dest.parent() {

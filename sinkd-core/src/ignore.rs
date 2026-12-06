@@ -54,7 +54,9 @@ impl Rules {
         if !self.ignored(rel_dir, true) {
             return true;
         }
-        self.pats.iter().any(|pat| pat.negate && pat.might_include_under(rel_dir))
+        self.pats
+            .iter()
+            .any(|pat| pat.negate && pat.might_include_under(rel_dir))
     }
 }
 
@@ -71,10 +73,14 @@ fn collect(root: &Path, dir: &Path, pats: &mut Vec<Pat>) {
             }
         }
     }
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut kids = Vec::new();
     for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() && entry.file_name() != ".git" {
             kids.push(entry.path());
         }
@@ -90,7 +96,9 @@ fn parse_line(line: &str, base: &str) -> Option<Pat> {
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let (negate, rest) = line.strip_prefix('!').map_or((false, line), |rest| (true, rest));
+    let (negate, rest) = line
+        .strip_prefix('!')
+        .map_or((false, line), |rest| (true, rest));
     let dir_only = rest.ends_with('/');
     let rest = rest.trim_end_matches('/');
     if rest.is_empty() {
@@ -108,7 +116,9 @@ fn parse_line(line: &str, base: &str) -> Option<Pat> {
 
 impl Pat {
     fn hits(&self, rel: &str, is_dir: bool) -> bool {
-        let Some(rest) = under_base(&self.base, rel) else { return false };
+        let Some(rest) = under_base(&self.base, rel) else {
+            return false;
+        };
         if rest.is_empty() {
             return false;
         }
@@ -140,11 +150,21 @@ impl Pat {
         } else {
             format!("{}/{}", self.base, self.body)
         };
-        let literal: String = full.split("**").next().unwrap_or("").split('*').next().unwrap_or("").trim_matches('/').to_string();
+        let literal: String = full
+            .split("**")
+            .next()
+            .unwrap_or("")
+            .split('*')
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+            .to_string();
         if literal.is_empty() {
             return true;
         }
-        literal == rel_dir || literal.starts_with(&format!("{rel_dir}/")) || rel_dir.starts_with(&format!("{literal}/"))
+        literal == rel_dir
+            || literal.starts_with(&format!("{rel_dir}/"))
+            || rel_dir.starts_with(&format!("{literal}/"))
     }
 }
 
@@ -206,7 +226,10 @@ mod tests {
 
     fn rules(lines: &[&str]) -> Rules {
         Rules {
-            pats: lines.iter().filter_map(|line| parse_line(line, "")).collect(),
+            pats: lines
+                .iter()
+                .filter_map(|line| parse_line(line, ""))
+                .collect(),
         }
     }
 

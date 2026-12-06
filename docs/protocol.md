@@ -27,3 +27,9 @@ A client with no basis file pulls with delete off and update-only on, then pushe
 `anchor_id` is the FNV-1a hex of the canonical path. Personal trees live at `{sync_root}/{user}/{anchor_id}/`. Shared trees live at `{sync_root}/share/{anchor_id}/`.
 
 Stop and reload go over a Unix socket, `$XDG_RUNTIME_DIR/sinkd.sock` or `sinkd-srv.sock`, not over Zenoh.
+
+The request `version` must be `1`. Anything else is refused. Nothing older is accepted.
+
+## Get
+
+`Body::Get { anchor_key, path }` copies one file or one directory out of an existing anchor. `path` is relative to the anchor root and may not contain `..`. The reply is `Granted` with `client_sends: false`. `dir` is true when `path` is a directory. The hub sends that path with libreflect and does not bump the anchor generation.

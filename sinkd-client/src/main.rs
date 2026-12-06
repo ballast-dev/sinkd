@@ -3,7 +3,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use sinkd_client::{list, load_client, pair, reload_running, run, stop_running, ClientOverrides};
+use sinkd_client::{
+    get, list, load_client, pair, reload_running, run, stop_running, ClientOverrides,
+};
 use sinkd_core::{expand, runtime_dir, state_dir};
 use sinkd_reflect::{sync_ssh, Opts};
 
@@ -48,6 +50,13 @@ enum Cmd {
     Ls {
         anchor_key: Option<String>,
         dir: Option<String>,
+    },
+    /// Copy one file or directory from an anchor. A directory's contents become `out`.
+    Get {
+        anchor_key: String,
+        path: String,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// One-shot copy over SSH using libreflect. `remote` is user@host:/path/.
     Ssh {
@@ -101,6 +110,41 @@ fn main() -> ExitCode {
                 dir,
             ))
             .map(|text| print!("{text}"))
+        }
+        Some(Cmd::Get {
+            anchor_key,
+            path,
+            out,
+        }) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            let rt = tokio::runtime::Runtime::new().expect("runtime");
+            let last = AtomicU64::new(0);
+            rt.block_on(get(
+                cli.config.as_deref(),
+                &state,
+                cli.server.clone(),
+                anchor_key,
+                path,
+                &out,
+                move |bytes, total| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev = last.load(Ordering::Relaxed);
+                    if bytes < total && now.saturating_sub(prev) < 100 {
+                        return;
+                    }
+                    if last
+                        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    println!("progress\t{bytes}\t{total}");
+                },
+            ))
+            .map(|stats| println!("done\t{}\t{}", stats.files, stats.bytes))
         }
         Some(Cmd::Ssh {
             remote,

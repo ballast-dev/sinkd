@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u8 = 4;
-pub const MIN_VERSION: u8 = 3;
+pub const VERSION: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -39,15 +38,10 @@ pub enum Body {
         anchor_key: String,
         dir: String,
     },
-    Fetch {
+    /// Send one file or directory of an existing anchor. `path` is relative to the anchor root.
+    Get {
         anchor_key: String,
         path: String,
-    },
-    Put {
-        anchor_key: String,
-        path: String,
-        size: u64,
-        basis: Option<(u64, i64)>,
     },
 }
 
@@ -60,6 +54,8 @@ pub enum Reply {
         client_sends: bool,
         delete: bool,
         update_only: bool,
+        /// Set for `Get` when `path` is a directory. Sync leaves it false.
+        dir: bool,
     },
     Behind {
         head: u64,
@@ -71,12 +67,6 @@ pub enum Reply {
     Listing {
         head: u64,
         entries: Vec<EntryInfo>,
-    },
-    FileGrant {
-        data_port: u16,
-        token: [u8; 16],
-        size: u64,
-        mtime: i64,
     },
 }
 

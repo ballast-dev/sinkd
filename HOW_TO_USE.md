@@ -103,7 +103,7 @@ State (keys, the remembered hub, what has already synced) lives in `~/.local/sta
 
 ## Leave it running
 
-The systemd units in `pkg/systemd/` are not enabled by the package. `systemctl enable --now sinkd-srv` makes this machine the hub. It runs as user `sinkd`, with the store at `/srv/sinkd` and the config at `/etc/sinkd/server.toml`. `systemctl enable --now sinkd@tony` watches tony's folders from `~tony/.config/sinkd/client.toml`, and the pair is kept in `~tony/.local/state/sinkd`. macOS plists are in `pkg/launchd/`.
+The systemd units in `pkg/systemd/` are not enabled by the package. `systemctl enable --now sinkd-srv` makes this machine the hub. It runs as user `sinkd`, with the store at `/srv/sinkd` and the config at `/etc/sinkd/server.toml`. On a desktop, `systemctl --user enable --now sinkd` watches your folders and needs no root. `systemctl enable --now sinkd@$USER` is the headless unit: it reads `/home/$USER/.config/sinkd/client.toml`, keeps the pair in `/home/$USER/.local/state/sinkd`, and listens on `/run/sinkd-$USER/sinkd.sock`. macOS plists are in `pkg/launchd/`.
 
 The hub prints the 6-digit pair code when a client connects, on stderr. Under systemd that line is also the service status. Start `sinkd pair` on the other machine, then on the hub:
 

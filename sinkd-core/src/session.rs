@@ -1,12 +1,17 @@
 use std::path::Path;
 
+use crate::host_port;
+
 pub enum Role<'a> {
     Server { bind: &'a str, port: u16 },
     Client { host: &'a str, port: u16 },
 }
 
 fn esc(path: &Path) -> String {
-    path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+    path.display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 pub async fn open_session(
@@ -21,16 +26,19 @@ pub async fn open_session(
     let (mode, listen, connect, tls_identity) = match role {
         Role::Server { bind, port } => (
             "router".to_string(),
-            format!("[\"tls/{bind}:{port}\"]"),
+            format!("[\"tls/{}\"]", host_port(bind, port)),
             "[]".to_string(),
             format!("listen_private_key: \"{key}\", listen_certificate: \"{cert}\","),
         ),
-        Role::Client { host, port } => (
-            "client".to_string(),
-            "[]".to_string(),
-            format!("[\"tls/{host}:{port}\"]"),
-            format!("connect_private_key: \"{key}\", connect_certificate: \"{cert}\","),
-        ),
+        Role::Client { host, port } => {
+            let endpoints = connect_endpoints(host, port).await;
+            (
+                "client".to_string(),
+                "[]".to_string(),
+                endpoints,
+                format!("connect_private_key: \"{key}\", connect_certificate: \"{cert}\","),
+            )
+        }
     };
     let json = format!(
         r#"{{
@@ -54,4 +62,21 @@ pub async fn open_session(
     );
     let config = zenoh::Config::from_json5(&json).map_err(|e| format!("zenoh config: {e}"))?;
     zenoh::open(config).await.map_err(|e| e.to_string())
+}
+
+/// One Zenoh endpoint per resolved address, so a name that is both IPv6 and IPv4 is tried both ways.
+async fn connect_endpoints(host: &str, port: u16) -> String {
+    let mut seen = Vec::new();
+    if let Ok(list) = tokio::net::lookup_host((crate::bare_host(host), port)).await {
+        for addr in list {
+            let endpoint = format!("\"tls/{}\"", host_port(&addr.ip().to_string(), addr.port()));
+            if !seen.contains(&endpoint) {
+                seen.push(endpoint);
+            }
+        }
+    }
+    if seen.is_empty() {
+        seen.push(format!("\"tls/{}\"", host_port(host, port)));
+    }
+    format!("[{}]", seen.join(", "))
 }
