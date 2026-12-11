@@ -11,6 +11,7 @@ pkg/artifacts/
 pkg/**/__gen/
 
 scenario/docker/bin/
+pkg/docker/out/
 
 # local libreflect release tarballs for test-local-docker (temporary)
 tar/
