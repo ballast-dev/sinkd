@@ -31,6 +31,13 @@ struct Cli {
     /// Fixed pair code, for scripts. Leave unset so the server prints a random code.
     #[arg(long, global = true)]
     pair_code: Option<String>,
+    #[arg(long, global = true)]
+    web_port: Option<u16>,
+    #[arg(long, global = true)]
+    web_bind: Option<String>,
+    /// `on` (default) or `off`. Off is for a reverse proxy that already terminates TLS.
+    #[arg(long, global = true)]
+    web_tls: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -49,6 +56,15 @@ fn main() -> ExitCode {
         Some(Cmd::Stop) => notify(&socket_path(&runtime, "sinkd-srv.sock"), "stop"),
         Some(Cmd::Reload) => notify(&socket_path(&runtime, "sinkd-srv.sock"), "reload"),
         None => {
+            let web_tls = match cli.web_tls.as_deref() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(other) => {
+                    eprintln!("sinkd-srv: --web-tls must be on or off, got {other}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let settings = load_server(
                 cli.config.as_deref(),
                 ServerOverrides {
@@ -60,6 +76,9 @@ fn main() -> ExitCode {
                     state_dir: cli.state_dir,
                     runtime_dir: Some(runtime),
                     fixed_pair_code: cli.pair_code,
+                    web_port: cli.web_port,
+                    web_bind: cli.web_bind,
+                    web_tls,
                 },
             );
             match settings {

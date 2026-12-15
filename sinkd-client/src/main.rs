@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Exchange keys with a running server. Type the code printed on the server.
+    /// Exchange keys with a running server. Type the code, or pass a `sinkd://` link.
     Pair {
         host: String,
         #[arg(long)]
@@ -94,9 +94,14 @@ fn main() -> ExitCode {
             code,
             pair_port,
         }) => {
-            let port = pair_port.unwrap_or(7449);
             let rt = tokio::runtime::Runtime::new().expect("runtime");
-            rt.block_on(pair(&state, &host, port, code))
+            match sinkd_client::parse_pair_target(&host, 7449, code) {
+                Ok((host, uri_port, code)) => {
+                    let port = pair_port.unwrap_or(uri_port);
+                    rt.block_on(pair(&state, &host, port, code))
+                }
+                Err(error) => Err(error),
+            }
         }
         Some(Cmd::Stop) => stop_running(&runtime),
         Some(Cmd::Reload) => reload_running(&runtime),
@@ -129,8 +134,7 @@ fn main() -> ExitCode {
                 move |bytes, total| {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
+                        .map_or(0, |d| d.as_millis() as u64);
                     let prev = last.load(Ordering::Relaxed);
                     if bytes < total && now.saturating_sub(prev) < 100 {
                         return;

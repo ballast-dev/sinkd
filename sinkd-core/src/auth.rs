@@ -132,14 +132,42 @@ pub fn load_peers(state: &Path) -> Result<HashMap<String, [u8; 32]>, String> {
 pub fn save_peer(state: &Path, client_id: &str, secret: [u8; 32]) -> Result<(), String> {
     let mut peers = load_peers(state)?;
     peers.insert(client_id.to_string(), secret);
+    write_peers(state, &peers)
+}
+
+pub fn remove_peer(state: &Path, client_id: &str) -> Result<(), String> {
+    let mut peers = load_peers(state)?;
+    peers.remove(client_id);
+    write_peers(state, &peers)
+}
+
+fn write_peers(state: &Path, peers: &HashMap<String, [u8; 32]>) -> Result<(), String> {
     let mut text = String::new();
-    for (id, secret) in &peers {
+    for (id, secret) in peers {
         text.push_str(id);
         text.push(' ');
         text.push_str(&hex_encode(secret));
         text.push('\n');
     }
     write_mode(&peers_path(state), text.as_bytes(), 0o600)
+}
+
+/// Leaf certificate for the hub web UI, signed by the hub CA. Kept across restarts.
+pub fn ensure_web_cert(state: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let cert_path = state.join("web.pem");
+    let key_path = state.join("web.key");
+    if cert_path.exists() && key_path.exists() {
+        return Ok((cert_path, key_path));
+    }
+    let ca_pem = fs::read_to_string(state.join("ca.pem")).map_err(|e| e.to_string())?;
+    let ca_key_pem = fs::read_to_string(state.join("ca.key")).map_err(|e| e.to_string())?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
+    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| e.to_string())?;
+    let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
+    let (cert_pem, key_pem) = sign("sinkd-web", &ca_cert, &ca_key)?;
+    write_mode(&cert_path, cert_pem.as_bytes(), 0o644)?;
+    write_mode(&key_path, key_pem.as_bytes(), 0o600)?;
+    Ok((cert_path, key_path))
 }
 
 pub fn ensure_client_id(state: &Path) -> Result<String, String> {

@@ -35,12 +35,15 @@ On the hub:
 sinkd-srv --sync-root ~/sinkd-data
 ```
 
-It listens on every interface. The ports are 7447 (control), 7448 (file data), and 7449 (pairing). When a client asks to pair, the hub prints a 6-digit code.
+It listens on every interface. The ports are 7447 (control), 7448 (file data), 7449 (pairing), and 7450 (the admin site, HTTPS). When a client asks to pair, the hub prints a 6-digit code.
 
-On the other machine, in a second terminal, type that code when asked:
+Open `https://<hub>:7450` for disk use, paired devices, and a pair code with a QR link. The first visit asks you to set an admin password. A container can set `SINKD_ADMIN_PASSWORD` instead, and `--web-tls=off` when a reverse proxy already terminates TLS. The health check is `GET /healthz`.
+
+On the other machine, type the code when asked, or paste the link from the admin site:
 
 ```bash
 sinkd pair 192.168.1.20
+sinkd pair 'sinkd://192.168.1.20:7449?code=123456'
 ```
 
 Use the hub's hostname or IP. Pairing is once per machine. Then start watching a folder:
@@ -83,6 +86,9 @@ bind = "0.0.0.0"
 zenoh_port = 7447
 data_port = 7448
 pair_port = 7449
+# web_port = 7450
+# web_bind = "0.0.0.0"
+# web_tls = true
 ```
 
 Client, `~/.config/sinkd/client.toml`:

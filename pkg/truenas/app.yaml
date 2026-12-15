@@ -1,0 +1,21 @@
+app_version: 1.0.0
+capabilities: []
+categories:
+  - storage
+description: sinkd hub. Sync store, pairing, and an admin site.
+home: https://github.com/krakjn/sinkd
+host_mounts: []
+icon: https://sinkd.octoworks.dev/favicon.svg
+keywords:
+  - sync
+  - backup
+maintainers:
+  - email: krakjn@gmail.com
+    name: krakjn
+name: sinkd
+run_as_context: []
+sources:
+  - https://github.com/krakjn/sinkd
+title: sinkd
+train: community
+version: 1.0.0

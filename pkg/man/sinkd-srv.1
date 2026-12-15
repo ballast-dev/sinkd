@@ -50,6 +50,20 @@ Pairing port. Default 7449.
 .TP
 .BI \-\-pair-code " code"
 Fixed pair code, for scripts. Leave unset and the server prints a random code.
+.TP
+.BI \-\-web-port " port"
+Admin site. Default 7450.
+.TP
+.BI \-\-web-bind " addr"
+Address for the admin site. Default is the same as
+.BR \-\-bind .
+.TP
+.BI \-\-web-tls " on|off"
+Serve the admin site with the hub certificate. Default
+.IR on .
+Use
+.I off
+behind a reverse proxy.
 .SH COMMANDS
 .TP
 .B stop

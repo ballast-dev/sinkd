@@ -1,0 +1,35 @@
+services:
+  sinkd:
+    image: ghcr.io/krakjn/sinkd:{{ .Values.sinkd.image_tag }}
+    restart: unless-stopped
+    environment:
+      SINKD_ADMIN_PASSWORD: {{ .Values.sinkd.admin_password | quote }}
+    ports:
+      - target: 7447
+        published: 7447
+        protocol: tcp
+      - target: 7448
+        published: 7448
+        protocol: tcp
+      - target: 7449
+        published: 7449
+        protocol: tcp
+      - target: 7450
+        published: {{ .Values.sinkd.web_port }}
+        protocol: tcp
+    volumes:
+      - type: {{ .Values.sinkd.data_type }}
+        target: /data
+        {{- if eq .Values.sinkd.data_type "hostPath" }}
+        source: {{ .Values.sinkd.data_host_path }}
+        {{- end }}
+      - type: ixVolume
+        target: /config
+        ix_volume_config:
+          dataset_name: config
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7450/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s

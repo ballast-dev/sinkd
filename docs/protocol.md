@@ -2,11 +2,11 @@
 
 Control is Zenoh over mutual TLS. File bytes are a plain TCP connection with libreflect on both ends. There is no rsync and no SSH on the normal path. `sinkd ssh` remains a one-shot fallback.
 
-Default ports, all bound by the server: Zenoh `7447`, data `7448`, pair `7449`.
+Default ports, all bound by the server: Zenoh `7447`, data `7448`, pair `7449`. The admin site is `7450`.
 
 ## Pairing
 
-The server prints a 6-digit code (`--pair-code` pins it for tests). The client connects to the pair port and exchanges length-prefixed frames (u32 big-endian length, then bytes):
+The server prints a 6-digit code (`--pair-code` pins it for tests). The admin site can also arm a code for 10 minutes; that code is used for the next pair attempt, ahead of a random one. The client connects to the pair port and exchanges length-prefixed frames (u32 big-endian length, then bytes):
 
 1. client id
 2. server `ready` (the code is not sent on the socket)
@@ -15,6 +15,10 @@ The server prints a 6-digit code (`--pair-code` pins it for tests). The client c
 5. server id, CA pem, client cert pem, client key pem, 32-byte secret
 
 Later requests carry that secret. The server compares it in constant time.
+
+`sinkd pair` accepts `sinkd://<host>:<pair-port>?code=<code>` in place of the host. The code is still sent only on the pair socket, after `ready`.
+
+The client control socket (`sinkd.sock`) answers `status` with one JSON line: `hub` (`online` or `offline`, from the hub liveliness token), `paused`, `anchors` (key, path, last_sync, error), and `transfer` (anchor, bytes, total) while a copy is running. `pause` and `resume` stop and start syncing. `stop` and `reload` are unchanged.
 
 ## Sync
 

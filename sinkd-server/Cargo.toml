@@ -21,11 +21,22 @@ name = "sinkd-srv"
 path = "src/main.rs"
 
 [dependencies]
+argon2 = "0.5"
+axum = { version = "0.8", features = ["json"] }
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
 clap.workspace = true
 env_logger.workspace = true
+libc = "0.2"
 log.workspace = true
+qrcode = { version = "0.14", features = ["svg"] }
+rust-embed = "8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde.workspace = true
+serde_json.workspace = true
 socket2 = "0.5"
+tokio-rustls = "0.26"
 sinkd-core = { path = "../sinkd-core" }
 sinkd-proto = { path = "../sinkd-proto" }
 sinkd-reflect = { path = "../sinkd-reflect" }

@@ -13,6 +13,8 @@ pub async fn serve(
     stop_tx: watch::Sender<bool>,
     mut stop_rx: watch::Receiver<bool>,
     reload: mpsc::UnboundedSender<()>,
+    status: watch::Receiver<String>,
+    pause: watch::Sender<bool>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -38,6 +40,8 @@ pub async fn serve(
                 };
                 let stop_tx = stop_tx.clone();
                 let reload = reload.clone();
+                let status = status.clone();
+                let pause = pause.clone();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(stream);
                     let mut line = String::new();
@@ -50,6 +54,19 @@ pub async fn serve(
                         }
                         "reload" => {
                             let _ = reload.send(());
+                        }
+                        "status" => {
+                            let mut text = status.borrow().clone();
+                            if !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            let _ = lines.write_all(text.as_bytes()).await;
+                        }
+                        "pause" => {
+                            let _ = pause.send(true);
+                        }
+                        "resume" => {
+                            let _ = pause.send(false);
                         }
                         other => {
                             let _ = lines.write_all(format!("unknown {other}\n").as_bytes()).await;

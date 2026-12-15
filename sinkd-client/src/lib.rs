@@ -1,5 +1,7 @@
 //! Watches anchors, asks the server for a token, and runs libreflect on a TCP socket.
 
+mod status;
+
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +27,57 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 pub use sinkd_core::{load_client, ClientOverrides};
+
+/// `sinkd://host:7449?code=123456` or a plain host. An explicit `code` wins over the query.
+pub fn parse_pair_target(
+    input: &str,
+    port: u16,
+    code: Option<String>,
+) -> Result<(String, u16, Option<String>), String> {
+    let input = input.trim();
+    let Some(rest) = input.strip_prefix("sinkd://") else {
+        return Ok((input.to_string(), port, code));
+    };
+    let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut from_uri = None;
+    for part in query.split('&') {
+        if let Some(value) = part.strip_prefix("code=") {
+            if !value.is_empty() {
+                from_uri = Some(value.to_string());
+            }
+        }
+    }
+    let (host, uri_port) = split_host_port(addr)?;
+    if host.is_empty() {
+        return Err("pair link is missing a host".into());
+    }
+    Ok((host, uri_port.unwrap_or(port), code.or(from_uri)))
+}
+
+fn split_host_port(addr: &str) -> Result<(String, Option<u16>), String> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "pair link has a bad address".to_string())?;
+        let port = tail
+            .strip_prefix(':')
+            .map(|text| {
+                text.parse::<u16>()
+                    .map_err(|_| "pair link has a bad port".to_string())
+            })
+            .transpose()?;
+        return Ok((host.to_string(), port));
+    }
+    match addr.rsplit_once(':') {
+        Some((host, text)) if !host.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+            let port = text
+                .parse::<u16>()
+                .map_err(|_| "pair link has a bad port".to_string())?;
+            Ok((host.to_string(), Some(port)))
+        }
+        _ => Ok((addr.to_string(), None)),
+    }
+}
 
 pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> Result<(), String> {
     let client_id = ensure_client_id(state)?;
@@ -89,16 +142,6 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel();
-    {
-        let stop_tx = stop_tx.clone();
-        let path = socket_path(&settings.runtime_dir, "sinkd.sock");
-        tokio::spawn(async move {
-            if let Err(e) = serve(path, stop_tx.clone(), stop_tx.subscribe(), reload_tx).await {
-                log::warn!("control socket: {e}");
-            }
-        });
-    }
-
     let applying = Arc::new(AtomicBool::new(false));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let flag = Arc::clone(&applying);
@@ -126,6 +169,59 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
             .map_err(|e| anchor_setup_err(&watch.path, &e, &settings.config_file))?;
         log::info!("watching {}", watch.path.display());
     }
+    let (live, status_rx) = status::Live::open(&watches);
+    let paused = Arc::new(AtomicBool::new(false));
+    let (pause_tx, mut pause_rx) = watch::channel(false);
+    {
+        let stop_tx = stop_tx.clone();
+        let path = socket_path(&settings.runtime_dir, "sinkd.sock");
+        tokio::spawn(async move {
+            if let Err(e) = serve(
+                path,
+                stop_tx.clone(),
+                stop_tx.subscribe(),
+                reload_tx,
+                status_rx,
+                pause_tx,
+            )
+            .await
+            {
+                log::warn!("control socket: {e}");
+            }
+        });
+    }
+    {
+        let live = Arc::clone(&live);
+        let flag = Arc::clone(&paused);
+        tokio::spawn(async move {
+            loop {
+                if pause_rx.changed().await.is_err() {
+                    break;
+                }
+                let on = *pause_rx.borrow();
+                flag.store(on, Ordering::Relaxed);
+                live.set_paused(on);
+            }
+        });
+    }
+    {
+        let live = Arc::clone(&live);
+        let session = session.clone();
+        let up = sinkd_proto::up_key(&bundle.server_id);
+        tokio::spawn(async move {
+            let Ok(sub) = session
+                .liveliness()
+                .declare_subscriber(&up)
+                .history(true)
+                .await
+            else {
+                return;
+            };
+            while let Ok(sample) = sub.recv_async().await {
+                live.set_hub(sample.kind() == zenoh::sample::SampleKind::Put);
+            }
+        });
+    }
     let mut rescan = tokio::time::interval(Duration::from_secs(30));
     rescan.tick().await;
 
@@ -148,7 +244,8 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                         continue;
                     }
                     // force is false so a pull's own writes, once the manifest matches, do not push again.
-                    if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, false, &applying).await {
+                    if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, false, &applying, &live, &paused).await {
+                        live.fail(&key_of(&watch), &e);
                         log::warn!("{}: {e}", watch.path.display());
                     }
                 }
@@ -176,11 +273,12 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     )
                     .is_empty()
                     {
-                        pull(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, true, false, &applying).await
+                        pull(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, true, false, &applying, &live, &paused).await
                     } else {
-                        sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, false, &applying).await
+                        sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, false, &applying, &live, &paused).await
                     };
                     if let Err(e) = result {
+                        live.fail(&key_of(&watch), &e);
                         log::warn!("pull {}: {e}", watch.path.display());
                     }
                 }
@@ -192,7 +290,8 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     if sinkd_core::dirty_with(&watch.path, &manifest, &rules).is_empty() {
                         continue;
                     }
-                    if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, watch, false, &applying).await {
+                    if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, watch, false, &applying, &live, &paused).await {
+                        live.fail(&key_of(watch), &e);
                         log::warn!("rescan {}: {e}", watch.path.display());
                     }
                 }
@@ -241,7 +340,12 @@ async fn sync_anchor(
     watch: &Watch,
     force: bool,
     applying: &AtomicBool,
+    live: &Arc<status::Live>,
+    paused: &AtomicBool,
 ) -> Result<(), String> {
+    if paused.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let key = key_of(watch);
     let manifest_file = manifest_path(&settings.state_dir, &key);
     let rules = sinkd_core::Rules::load(&watch.path, &watch.ignore);
@@ -253,7 +357,7 @@ async fn sync_anchor(
     .is_empty();
     if read_basis(&settings.state_dir, &key).is_none() {
         pull(
-            session, rpc, settings, client_id, secret, watch, false, true, applying,
+            session, rpc, settings, client_id, secret, watch, false, true, applying, live, paused,
         )
         .await?;
     }
@@ -299,6 +403,7 @@ async fn sync_anchor(
                 delete,
                 update_only,
                 applying,
+                live,
             )
             .await?;
             write_basis(&settings.state_dir, &key, head.saturating_add(1))?;
@@ -330,7 +435,8 @@ async fn sync_anchor(
                 log::warn!("kept {}", path.display());
             }
             pull(
-                session, rpc, settings, client_id, secret, watch, true, false, applying,
+                session, rpc, settings, client_id, secret, watch, true, false, applying, live,
+                paused,
             )
             .await?;
             Ok(())
@@ -350,7 +456,12 @@ async fn pull(
     delete: bool,
     update_only: bool,
     applying: &AtomicBool,
+    live: &Arc<status::Live>,
+    paused: &AtomicBool,
 ) -> Result<(), String> {
+    if paused.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let request = Request {
         version: VERSION,
         client_id: client_id.to_string(),
@@ -384,6 +495,7 @@ async fn pull(
                 delete,
                 update_only,
                 applying,
+                live,
             )
             .await?;
             let key = key_of(watch);
@@ -410,12 +522,20 @@ async fn transfer(
     delete: bool,
     update_only: bool,
     applying: &AtomicBool,
+    live: &Arc<status::Live>,
 ) -> Result<(), String> {
     let host = settings.server.clone();
     let dir = watch.path.clone();
     let rules = sinkd_core::Rules::load(&watch.path, &watch.ignore);
+    let anchor = key_of(watch);
+    live.begin(&anchor);
+    let progress_live = Arc::clone(live);
+    let progress_key = anchor.clone();
+    let progress: Box<dyn Fn(u64, u64) + Send + Sync> = Box::new(move |bytes, total| {
+        progress_live.progress(&progress_key, bytes, total);
+    });
     applying.store(true, Ordering::Relaxed);
-    let result = tokio::task::spawn_blocking(move || {
+    let joined = tokio::task::spawn_blocking(move || {
         let sock =
             std::net::TcpStream::connect((host.as_str(), data_port)).map_err(|e| e.to_string())?;
         let _ = sock.set_nodelay(true);
@@ -436,13 +556,17 @@ async fn transfer(
                 update_only,
             },
             rules,
-            None,
+            Some(progress),
         )
         .map(|_| ())
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
     applying.store(false, Ordering::Relaxed);
+    let result = joined.map_err(|e| e.to_string()).and_then(|inner| inner);
+    match &result {
+        Ok(()) => live.finish(&anchor),
+        Err(error) => live.fail(&anchor, error),
+    }
     result
 }
 
@@ -791,6 +915,38 @@ mod list_format {
             ],
         );
         assert_eq!(listing, "head\t9\ndir\tphotos\t0\t10\nfile\ta.txt\t4\t11\n");
+    }
+}
+
+#[cfg(test)]
+mod pair_target {
+    use super::parse_pair_target;
+
+    #[test]
+    fn uri_carries_host_port_and_code() {
+        let (host, port, code) =
+            parse_pair_target("sinkd://nas.local:7449?code=123456", 1, None).unwrap();
+        assert_eq!(host, "nas.local");
+        assert_eq!(port, 7449);
+        assert_eq!(code.as_deref(), Some("123456"));
+    }
+
+    #[test]
+    fn a_bracketed_address_keeps_the_host() {
+        let (host, port, code) =
+            parse_pair_target("sinkd://[::1]:7449?code=123456", 1, None).unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 7449);
+        assert_eq!(code.as_deref(), Some("123456"));
+    }
+
+    #[test]
+    fn a_plain_host_keeps_the_given_port_and_code() {
+        let (host, port, code) =
+            parse_pair_target("nas.local", 7449, Some("000111".into())).unwrap();
+        assert_eq!(host, "nas.local");
+        assert_eq!(port, 7449);
+        assert_eq!(code.as_deref(), Some("000111"));
     }
 }
 

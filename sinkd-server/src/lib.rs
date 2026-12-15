@@ -1,9 +1,11 @@
 //! Hub: Zenoh for control, TCP for file bytes, libreflect on the socket.
 
-use std::collections::HashMap;
+mod web;
+
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sinkd_core::{
@@ -58,11 +60,24 @@ struct Permit {
     guard: OwnedMutexGuard<()>,
 }
 
+struct Recent {
+    anchor_key: String,
+    head: u64,
+    writer: String,
+    at: i64,
+}
+
 struct Hub {
     anchors: HashMap<String, Anchor>,
     permits: HashMap<[u8; 16], Permit>,
     peers: HashMap<String, [u8; 32]>,
     sync_root: PathBuf,
+    /// One-time code from the web UI, and when it was armed.
+    pending: Option<(String, Instant)>,
+    pair_gen: watch::Sender<u64>,
+    events: VecDeque<Recent>,
+    /// Last successful request, unix seconds.
+    seen: HashMap<String, i64>,
 }
 
 type SharedHub = Arc<Mutex<Hub>>;
@@ -105,6 +120,9 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         log::warn!("IPv6 is unavailable; listening on 0.0.0.0");
         settings.bind = "0.0.0.0".into();
     }
+    if settings.web_bind == "::" && !ipv6_listen_ok() {
+        settings.web_bind = "0.0.0.0".into();
+    }
     std::fs::create_dir_all(&settings.sync_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&settings.state_dir).map_err(|e| e.to_string())?;
     let identity = ensure_server_identity(&settings.state_dir)?;
@@ -125,21 +143,57 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    let (pair_tx, pair_rx) = watch::channel(0_u64);
     let hub: SharedHub = Arc::new(Mutex::new(Hub {
         anchors: load_anchors(&settings.sync_root)?,
         permits: HashMap::new(),
         peers: load_peers(&settings.state_dir)?,
         sync_root: settings.sync_root.clone(),
+        pending: None,
+        pair_gen: pair_tx,
+        events: VecDeque::new(),
+        seen: HashMap::new(),
     }));
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (status_tx, status_rx) = watch::channel("{}".to_string());
+    let (pause_tx, _pause_rx) = watch::channel(false);
+    drop(status_tx);
     {
         let stop_tx = stop_tx.clone();
         let path = socket_path(&settings.runtime_dir, "sinkd-srv.sock");
         tokio::spawn(async move {
-            if let Err(e) = serve(path, stop_tx.clone(), stop_tx.subscribe(), reload_tx).await {
+            if let Err(e) = serve(
+                path,
+                stop_tx.clone(),
+                stop_tx.subscribe(),
+                reload_tx,
+                status_rx,
+                pause_tx,
+            )
+            .await
+            {
                 log::warn!("control socket: {e}");
+            }
+        });
+    }
+
+    web::install_admin(&settings.state_dir)?;
+    let web_listener = listen(&settings.web_bind, settings.web_port)?;
+    log::info!(
+        "web {}://{}:{}",
+        if settings.web_tls { "https" } else { "http" },
+        settings.web_bind,
+        settings.web_port
+    );
+    {
+        let hub = Arc::clone(&hub);
+        let settings = settings.clone();
+        let stop = stop_tx.subscribe();
+        tokio::spawn(async move {
+            if let Err(e) = web::serve(settings, hub, pair_rx, web_listener, stop).await {
+                log::warn!("web: {e}");
             }
         });
     }
@@ -221,8 +275,8 @@ async fn handle_pair(
 ) -> Result<(), String> {
     let client_id = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
     let client_id = client_id.trim().to_string();
-    let code = match fixed {
-        Some(code) => code.to_string(),
+    let code = match take_code(fixed, &mut hub.lock().await.pending) {
+        Some(code) => code,
         None => format!(
             "{:06}",
             u32::from_be_bytes(random_bytes::<4>()?) % 1_000_000
@@ -239,7 +293,12 @@ async fn handle_pair(
     }
     let server_id = std::fs::read_to_string(state.join("id")).map_err(|e| e.to_string())?;
     let (ca, cert, key, secret) = issue_client(state, &client_id)?;
-    hub.lock().await.peers = load_peers(state)?;
+    {
+        let mut locked = hub.lock().await;
+        locked.peers = load_peers(state)?;
+        let next = locked.pair_gen.borrow().saturating_add(1);
+        let _ = locked.pair_gen.send(next);
+    }
     write_frame(&mut sock, b"ok").await?;
     write_frame(&mut sock, server_id.trim().as_bytes()).await?;
     write_frame(&mut sock, ca.as_bytes()).await?;
@@ -370,8 +429,8 @@ async fn grant(
         return Reply::Failed { message: e };
     }
     let lock = {
-        let hub = hub.lock().await;
-        match auth(&hub, request) {
+        let mut hub = hub.lock().await;
+        match auth(&mut hub, request) {
             Ok(()) => {}
             Err(message) => return Reply::Failed { message },
         }
@@ -449,15 +508,37 @@ async fn grant(
     }
 }
 
-fn auth(hub: &Hub, request: &Request) -> Result<(), String> {
-    let Some(secret) = hub.peers.get(&request.client_id) else {
+fn auth(hub: &mut Hub, request: &Request) -> Result<(), String> {
+    let Some(secret) = hub.peers.get(&request.client_id).copied() else {
         return Err("client is not paired".into());
     };
-    if secrets_eq(secret, &request.secret) {
+    if secrets_eq(&secret, &request.secret) {
+        hub.seen.insert(request.client_id.clone(), unix_now());
         Ok(())
     } else {
         Err("bad client secret".into())
     }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+/// `--pair-code`, then a fresh web code, then `None` so the caller prints a random one.
+fn take_code(fixed: Option<&str>, pending: &mut Option<(String, Instant)>) -> Option<String> {
+    if let Some(code) = fixed {
+        return Some(code.to_string());
+    }
+    let (code, at) = pending.take()?;
+    if at.elapsed() > Duration::from_mins(10) {
+        return None;
+    }
+    Some(code)
 }
 
 async fn ensure_anchor(
@@ -507,8 +588,8 @@ fn safe_rel(path: &str) -> Result<PathBuf, String> {
 }
 
 async fn list_anchors(hub: &SharedHub, request: &Request) -> Reply {
-    let locked = hub.lock().await;
-    if let Err(message) = auth(&locked, request) {
+    let mut locked = hub.lock().await;
+    if let Err(message) = auth(&mut locked, request) {
         return Reply::Failed { message };
     }
     let mut anchors: Vec<AnchorInfo> = locked
@@ -531,8 +612,8 @@ async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &st
         Ok(rel) => rel,
         Err(message) => return Reply::Failed { message },
     };
-    let locked = hub.lock().await;
-    if let Err(message) = auth(&locked, request) {
+    let mut locked = hub.lock().await;
+    if let Err(message) = auth(&mut locked, request) {
         return Reply::Failed { message };
     }
     let Some(anchor) = locked.anchors.get(anchor_key) else {
@@ -601,8 +682,8 @@ async fn get_grant(
         }
     };
     let lock = {
-        let locked = hub.lock().await;
-        if let Err(message) = auth(&locked, request) {
+        let mut locked = hub.lock().await;
+        if let Err(message) = auth(&mut locked, request) {
             return Reply::Failed { message };
         }
         let Some(anchor) = locked.anchors.get(anchor_key) else {
@@ -620,13 +701,10 @@ async fn get_grant(
         };
     };
     let src = locked.sync_root.join(anchor_key).join(&rel);
-    let meta = match std::fs::symlink_metadata(&src) {
-        Ok(meta) => meta,
-        Err(_) => {
-            return Reply::Failed {
-                message: "missing file".into(),
-            }
-        }
+    let Ok(meta) = std::fs::symlink_metadata(&src) else {
+        return Reply::Failed {
+            message: "missing file".into(),
+        };
     };
     if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
         return Reply::Failed {
@@ -740,12 +818,22 @@ async fn handle_data(
         let event = HeadEvent {
             anchor_key: anchor_key.clone(),
             head,
-            writer: client_id,
+            writer: client_id.clone(),
         };
         session
             .put(event_key(server_id, &anchor_key), encode(&event)?)
             .await
             .map_err(|e| e.to_string())?;
+        let mut locked = hub.lock().await;
+        locked.events.push_back(Recent {
+            anchor_key: anchor_key.clone(),
+            head,
+            writer: client_id,
+            at: unix_now(),
+        });
+        while locked.events.len() > 20 {
+            locked.events.pop_front();
+        }
     }
     drop(guard);
     Ok(())
@@ -837,6 +925,30 @@ fn send_notify(
         ));
     }
     sock.send_to(msg, std::path::Path::new(addr))
+}
+
+#[cfg(test)]
+mod pair_code_test {
+    use std::time::{Duration, Instant};
+
+    use super::take_code;
+
+    #[test]
+    fn fixed_code_wins_and_pending_expires() {
+        let mut pending = Some(("111111".to_string(), Instant::now()));
+        assert_eq!(
+            take_code(Some("999999"), &mut pending).as_deref(),
+            Some("999999")
+        );
+        assert!(pending.is_some());
+        assert_eq!(take_code(None, &mut pending).as_deref(), Some("111111"));
+        assert!(pending.is_none());
+
+        pending = Instant::now()
+            .checked_sub(Duration::from_secs(601))
+            .map(|at| ("222222".to_string(), at));
+        assert!(take_code(None, &mut pending).is_none());
+    }
 }
 
 #[cfg(test)]

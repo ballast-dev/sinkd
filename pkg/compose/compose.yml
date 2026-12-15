@@ -1,0 +1,18 @@
+services:
+  sinkd:
+    image: ghcr.io/krakjn/sinkd:latest
+    restart: unless-stopped
+    ports:
+      - "7447:7447"
+      - "7448:7448"
+      - "7449:7449"
+      - "7450:7450"
+    environment:
+      SINKD_ADMIN_PASSWORD: ${SINKD_ADMIN_PASSWORD:?set an admin password}
+    volumes:
+      - sinkd-config:/config
+      - sinkd-data:/data
+
+volumes:
+  sinkd-config:
+  sinkd-data:

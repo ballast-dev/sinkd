@@ -1,0 +1,43 @@
+groups:
+  - name: sinkd
+    description: sinkd hub
+questions:
+  - variable: image_tag
+    label: Image tag
+    group: sinkd
+    schema:
+      type: string
+      default: latest
+  - variable: admin_password
+    label: Admin password
+    description: First-run password for the web UI. At least 8 characters.
+    group: sinkd
+    schema:
+      type: string
+      private: true
+      default: ""
+  - variable: web_port
+    label: Web UI host port
+    description: Published on the host. The container listens on 7450.
+    group: sinkd
+    schema:
+      type: int
+      default: 7450
+  - variable: data_type
+    label: Store type
+    group: sinkd
+    schema:
+      type: string
+      default: ixVolume
+      enum:
+        - value: ixVolume
+          description: App volume
+        - value: hostPath
+          description: Host path
+  - variable: data_host_path
+    label: Store host path
+    group: sinkd
+    schema:
+      type: hostpath
+      show_if: [["data_type", "=", "hostPath"]]
+      default: /mnt/sinkd

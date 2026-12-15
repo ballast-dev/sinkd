@@ -8,8 +8,9 @@ mod paths;
 mod session;
 
 pub use auth::{
-    ensure_client_id, ensure_server_identity, issue_client, load_client_bundle, load_peers,
-    save_client_bundle, save_peer, secrets_eq, ClientBundle, ServerIdentity,
+    ensure_client_id, ensure_server_identity, ensure_web_cert, issue_client, load_client_bundle,
+    load_peers, remove_peer, save_client_bundle, save_peer, secrets_eq, ClientBundle,
+    ServerIdentity,
 };
 pub use control::{notify, serve, socket_path};
 pub use ignore::Rules;
@@ -41,6 +42,9 @@ pub struct ServerSettings {
     pub data_port: u16,
     pub pair_port: u16,
     pub fixed_pair_code: Option<String>,
+    pub web_port: u16,
+    pub web_bind: String,
+    pub web_tls: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +65,9 @@ struct ServerFile {
     zenoh_port: Option<u16>,
     data_port: Option<u16>,
     pair_port: Option<u16>,
+    web_port: Option<u16>,
+    web_bind: Option<String>,
+    web_tls: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +100,9 @@ pub struct ServerOverrides {
     pub state_dir: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub fixed_pair_code: Option<String>,
+    pub web_port: Option<u16>,
+    pub web_bind: Option<String>,
+    pub web_tls: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -124,15 +134,22 @@ pub fn load_server(
         .sync_root
         .or(file.sync_root.map(|s| expand(&s)))
         .unwrap_or_else(|| expand("~/sinkd-data"));
+    let bind = over.bind.or(file.bind).unwrap_or_else(|| "::".to_string());
     Ok(ServerSettings {
         sync_root,
         state_dir: over.state_dir.unwrap_or_else(|| state_dir("sinkd-srv")),
         runtime_dir: over.runtime_dir.unwrap_or_else(runtime_dir),
-        bind: over.bind.or(file.bind).unwrap_or_else(|| "::".to_string()),
+        web_bind: over
+            .web_bind
+            .or(file.web_bind)
+            .unwrap_or_else(|| bind.clone()),
+        bind,
         zenoh_port: over.zenoh_port.or(file.zenoh_port).unwrap_or(7447),
         data_port: over.data_port.or(file.data_port).unwrap_or(7448),
         pair_port: over.pair_port.or(file.pair_port).unwrap_or(7449),
         fixed_pair_code: over.fixed_pair_code,
+        web_port: over.web_port.or(file.web_port).unwrap_or(7450),
+        web_tls: over.web_tls.or(file.web_tls).unwrap_or(true),
     })
 }
 
