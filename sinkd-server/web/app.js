@@ -42,7 +42,7 @@ function renderGate(session) {
   const setup = session.setup;
   app.innerHTML = `
     <section class="gate">
-      <h1>sinkd</h1>
+      <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
       <p class="muted">${setup ? "Choose an admin password for this hub." : "Sign in to this hub."}</p>
       <form id="gate">
         <input id="password" type="password" autocomplete="${setup ? "new-password" : "current-password"}" placeholder="Password" required minlength="8">
@@ -70,7 +70,7 @@ function renderGate(session) {
 function renderApp() {
   app.innerHTML = `
     <header>
-      <h1>sinkd</h1>
+      <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
       <button id="logout" type="button">Sign out</button>
     </header>
     <section>

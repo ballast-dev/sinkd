@@ -696,7 +696,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .footer a { text-decoration: none; }
 .footer a:hover { color: var(--ink); }
 .foot-brand { display: flex; align-items: center; gap: 0.7rem; color: var(--ink); }
-.foot-brand img { filter: invert(1) opacity(0.85); }
+.foot-brand img { opacity: 0.95; }
 
 /* ---------- reveal ---------- */
 

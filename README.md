@@ -1,4 +1,4 @@
-# ![image](assets/imgs/sinkd-black-txt.png)
+# <img src="docs/brand/mark.svg" alt="" width="48" height="48"> <picture><source media="(prefers-color-scheme: dark)" srcset="docs/brand/wordmark-white.png"><img src="docs/brand/wordmark-black.png" alt="sinkd" height="28"></picture>
 
 ## _Don't get out of `sinkd`_ ⚓︎
 

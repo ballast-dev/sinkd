@@ -25,6 +25,7 @@ main {
 }
 
 h1 { font-size: 22px; font-weight: 600; margin: 0; }
+h1.brand { display: flex; align-items: center; gap: 8px; }
 h2 { font-size: 15px; font-weight: 600; margin: 0 0 12px; }
 
 header {

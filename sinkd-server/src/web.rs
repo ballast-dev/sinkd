@@ -286,7 +286,14 @@ async fn require_auth(State(web): State<Web>, request: Request, next: Next) -> R
 fn is_public(path: &str) -> bool {
     matches!(
         path,
-        "/healthz" | "/api/session" | "/api/setup" | "/api/login" | "/" | "/app.js" | "/app.css"
+        "/healthz"
+            | "/api/session"
+            | "/api/setup"
+            | "/api/login"
+            | "/"
+            | "/app.js"
+            | "/app.css"
+            | "/favicon.svg"
     )
 }
 
@@ -695,6 +702,8 @@ async fn asset(uri: axum::http::Uri) -> Response {
         "text/javascript; charset=utf-8"
     } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("css")) {
         "text/css; charset=utf-8"
+    } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+        "image/svg+xml"
     } else {
         "text/html; charset=utf-8"
     };
