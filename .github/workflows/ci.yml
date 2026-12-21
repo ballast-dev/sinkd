@@ -81,7 +81,9 @@ jobs:
           bin="target/${{ matrix.target }}/release"
           stage=$(mktemp -d)
           cp "$bin/sinkd" "$bin/sinkd-srv" pkg/man/sinkd.1 pkg/man/sinkd-srv.1 "$stage/"
-          tar -C "$stage" -czf "dist/sinkd-${{ matrix.platform }}.tar.gz" sinkd sinkd-srv sinkd.1 sinkd-srv.1
+          ver=$(bump print)
+          ver=${ver#v}
+          tar -C "$stage" -czf "dist/sinkd-${ver}-${{ matrix.platform }}.tar.gz" sinkd sinkd-srv sinkd.1 sinkd-srv.1
           rm -rf "$stage"
           if [[ "$(uname -s)" == Linux ]]; then
             bash pkg/debian/create.sh
@@ -118,61 +120,6 @@ jobs:
           cd dist
           sha256sum -- * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --generate-notes -- *
-
-  publish:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, release]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          sha256sum -- * > SHA256SUMS
-          printf '%s\n' "$GITHUB_SHA" > COMMIT
-          deb=$(echo sinkd_*_amd64.deb)
-          if [ ! -f "$deb" ]; then
-            echo "amd64 deb missing; cannot write VERSION" >&2
-            exit 1
-          fi
-          ver=${deb#sinkd_}
-          ver=${ver%_amd64.deb}
-          printf '%s\n' "$ver" > VERSION
-
-      - name: site
-        run: bash scripts/prepare-site.sh
-
-      - uses: actions/configure-pages@v5
-
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
-
-  # deploy-pages lists artifacts as soon as it starts. In the same job as the
-  # upload, that list often misses github-pages (actions/deploy-pages#451).
-  deploy:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: publish
-    runs-on: ubuntu-24.04
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    concurrency:
-      group: pages
-      cancel-in-progress: false
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v5
 
   # Tag pushes wrap the binaries this workflow just built.
   # A manual run wraps an existing GitHub release, so 0.5.0 needs no new tag.
@@ -221,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pkg/docker/out
-          base="https://github.com/krakjn/sinkd/releases/download/${TAG}"
+          base="https://github.com/ballast-dev/sinkd/releases/download/${TAG}"
           curl -fsSL -o /tmp/x64.tgz "${base}/sinkd-linux-x86_64.tar.gz"
           curl -fsSL -o /tmp/arm.tgz "${base}/sinkd-linux-arm64.tar.gz"
           tar -xzf /tmp/x64.tgz -C pkg/docker/out sinkd-srv

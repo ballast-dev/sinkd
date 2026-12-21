@@ -67,15 +67,6 @@ test-local-docker: musl-docker
     docker build -t sinkd-scenario scenario/docker
     bash scenario/docker/run.sh
 
-# Assemble the pages site and open it. Ctrl-C stops the server.
-site:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    bash scripts/assemble-site.sh
-    echo "http://127.0.0.1:8765  (Ctrl-C to stop)"
-    (sleep 0.4 && xdg-open http://127.0.0.1:8765) >/dev/null 2>&1 &
-    exec python3 -m http.server 8765 --directory _site
-
 clean:
     cargo clean --workspace
     rm -rf scenario/docker/bin

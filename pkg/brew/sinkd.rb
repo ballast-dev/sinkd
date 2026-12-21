@@ -1,15 +1,14 @@
 # Homebrew formula (macOS). libreflect is a separate package. The build looks for
 # libreflect.a in Homebrew's lib directory, /usr/local/lib, or $REFLECT_LIB_DIR.
 #
-# homepage is https://sinkd.octoworks.dev: that DNS name is this repo's GitHub Pages site.
 # head stays the git URL, because that is what brew clones.
 #
 #   brew install --head ./pkg/brew/sinkd.rb
 
 class Sinkd < Formula
   desc "Hub-and-spoke file sync (Zenoh control, libreflect data)"
-  homepage "https://sinkd.octoworks.dev"
-  head "https://github.com/krakjn/sinkd.git", branch: "main"
+  homepage "https://sinkd.ballast.dev"
+  head "https://github.com/ballast-dev/sinkd.git", branch: "main"
 
   depends_on "rust" => :build
   depends_on "pkgconf" => :build

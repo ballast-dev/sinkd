@@ -3,7 +3,7 @@
 # The binary is a static musl build with libreflect.a linked in. No runtime library deps.
 # Set SINKD_BIN / SINKD_SRV_BIN to override.
 # Version is `bump print` from https://github.com/krakjn/bump (bump.toml).
-# Homepage is https://sinkd.octoworks.dev: that DNS name is this repo's GitHub Pages site.
+# Homepage is https://sinkd.ballast.dev.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -91,7 +91,7 @@ Package: sinkd
 Version: ${VERSION}
 Architecture: ${DEB_ARCH}
 Maintainer: Tony <krakjn@gmail.com>
-Homepage: https://sinkd.octoworks.dev
+Homepage: https://sinkd.ballast.dev
 Section: utils
 Priority: optional
 Description: Deployable Cloud, file sync daemon.
