@@ -499,13 +499,14 @@ fn disk_space(path: &Path) -> Result<(u64, u64), String> {
     if rc != 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    // fsblkcnt_t is already u64 on Linux and narrower on other targets.
-    #[allow(clippy::useless_conversion)]
-    let block = u64::try_from(stat.f_frsize).unwrap_or(0);
-    #[allow(clippy::useless_conversion)]
-    let total = block.saturating_mul(u64::try_from(stat.f_blocks).unwrap_or(0));
-    #[allow(clippy::useless_conversion)]
-    let free = block.saturating_mul(u64::try_from(stat.f_bavail).unwrap_or(0));
+    // f_frsize is u64 everywhere. f_blocks and f_bavail are u32 on macOS.
+    let block = stat.f_frsize;
+    #[cfg(target_vendor = "apple")]
+    let (blocks, avail) = (u64::from(stat.f_blocks), u64::from(stat.f_bavail));
+    #[cfg(not(target_vendor = "apple"))]
+    let (blocks, avail) = (stat.f_blocks, stat.f_bavail);
+    let total = block.saturating_mul(blocks);
+    let free = block.saturating_mul(avail);
     Ok((total, free))
 }
 

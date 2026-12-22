@@ -124,12 +124,12 @@ struct Client {
 }
 
 impl Hub {
-    /// Uses `base`, `base + 1`, and `base + 2` for zenoh, data, and pair.
+    /// Uses `base` through `base + 3` for zenoh, data, pair, and the admin site.
     fn start(base: u16, code: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let sync = root.path().join("sync");
         let log = root.path().join("srv.log");
-        let (zenoh, data, pair) = (base, base + 1, base + 2);
+        let (zenoh, data, pair, web) = (base, base + 1, base + 2, base + 3);
         let p = |name: &str| root.path().join(name).to_string_lossy().into_owned();
         let server = spawn(
             &bin("sinkd-srv"),
@@ -148,6 +148,8 @@ impl Hub {
                 &data.to_string(),
                 "--pair-port",
                 &pair.to_string(),
+                "--web-port",
+                &web.to_string(),
                 "--pair-code",
                 code,
             ],
