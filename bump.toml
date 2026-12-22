@@ -14,7 +14,7 @@ prefix = ""
 mode = "semver"
 delimiter = "."
 major = 0
-minor = 5
+minor = 6
 patch = 0
 
 [phase]
@@ -32,7 +32,7 @@ separator = "+"
 
 [timestamp]
 format = "%Y-%m-%d %H:%M:%S %Z"
-last = "2026-11-25 18:46:47 UTC"
+last = "2026-12-22 06:10:15 UTC"
 
 # printed label: shown but never tracked, useful injecting dynamic values
 #  - position: "before-prefix", "after-prefix",
