@@ -294,6 +294,7 @@ fn is_public(path: &str) -> bool {
             | "/app.js"
             | "/app.css"
             | "/favicon.svg"
+            | "/moonhouse.ttf"
     )
 }
 
@@ -605,6 +606,8 @@ async fn forget(
 struct PathQuery {
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    inline: bool,
 }
 
 async fn files(
@@ -656,6 +659,26 @@ async fn raw_file(
         || "download".into(),
         |name| name.to_string_lossy().replace('"', ""),
     );
+    if query.inline {
+        let Some(mime) = image_type(&name) else {
+            return Err(ApiError::bad("not an image"));
+        };
+        if meta.len() > IMAGE_PREVIEW_CAP {
+            return Err(ApiError::bad("too large to preview"));
+        }
+        return Ok((
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("inline; filename=\"{name}\""),
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            ],
+            Body::from_stream(ReaderStream::new(file)),
+        )
+            .into_response());
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -667,6 +690,21 @@ async fn raw_file(
         Body::from_stream(ReaderStream::new(file)),
     )
         .into_response())
+}
+
+const IMAGE_PREVIEW_CAP: u64 = 50 * 1024 * 1024;
+
+fn image_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => return None,
+    })
 }
 
 fn resolve_inside(root: &Path, rel: &str) -> Result<PathBuf, ApiError> {
@@ -717,6 +755,8 @@ async fn asset(uri: axum::http::Uri) -> Response {
         "text/css; charset=utf-8"
     } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
         "image/svg+xml"
+    } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("ttf")) {
+        "font/ttf"
     } else {
         "text/html; charset=utf-8"
     };
@@ -750,5 +790,19 @@ impl From<String> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, self.message).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_type;
+
+    #[test]
+    fn inline_preview_accepts_browser_images_only() {
+        assert_eq!(image_type("shot.JPG"), Some("image/jpeg"));
+        assert_eq!(image_type("icon.png"), Some("image/png"));
+        assert_eq!(image_type("note.html"), None);
+        assert_eq!(image_type("draw.svg"), None);
+        assert_eq!(image_type("readme.txt"), None);
     }
 }
