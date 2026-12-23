@@ -548,7 +548,11 @@ async fn pull(
             )
             .await?;
             let key = key_of(watch);
-            write_basis(&settings.state_dir, &key, head)?;
+            // update_only leaves hub deletes on disk. Keep an existing basis so
+            // the next push still looks behind. A first pull has no basis yet.
+            if !update_only || read_basis(&settings.state_dir, &key).is_none() {
+                write_basis(&settings.state_dir, &key, head)?;
+            }
             let scanned = sinkd_core::scan_with(
                 &watch.path,
                 &sinkd_core::Rules::load(&watch.path, &watch.ignore),

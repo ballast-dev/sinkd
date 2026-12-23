@@ -14,9 +14,17 @@ services:
       - /run/sinkd
       - --bind
       - 0.0.0.0
+      - --web-bind
+      - 0.0.0.0
+      - --web-tls
+      - "off"
       - --pair-code
       - "424242"
+    environment:
+      SINKD_ADMIN_PASSWORD: password1
     hostname: server
+    ports:
+      - "17450:7450"
     volumes:
       - srv-data:/data
       - srv-state:/var/lib/sinkd-srv
