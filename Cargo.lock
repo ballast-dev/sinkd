@@ -5614,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "scenario"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "sinkd",
@@ -6010,7 +6010,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap 4.5.53",
  "env_logger",
@@ -6029,7 +6029,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "log",
@@ -6044,7 +6044,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "postcard",
  "serde",
@@ -6052,7 +6052,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd-reflect"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "sinkd-core",
@@ -6062,7 +6062,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd-reflect-sys"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bindgen",
  "pkg-config",
@@ -6070,7 +6070,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd-srv"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "axum",
@@ -6098,7 +6098,7 @@ dependencies = [
 
 [[package]]
 name = "sinkd-ui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "futures-channel",
  "iced",

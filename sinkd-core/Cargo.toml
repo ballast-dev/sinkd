@@ -1,6 +1,6 @@
 [package]
 name = "sinkd-core"
-version = "0.6.0"
+version = "0.7.0"
 description = "Shared config, identity, and manifests for sinkd"
 edition.workspace = true
 license.workspace = true

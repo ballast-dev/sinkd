@@ -217,9 +217,7 @@ fn wait_lines(path: &Path, needle: &str, at_least: usize, limit: Duration) {
         if text.matches(needle).count() >= at_least {
             return;
         }
-        if text.contains("Address already in use") {
-            panic!("{text}");
-        }
+        assert!(!text.contains("Address already in use"), "{text}");
         thread::sleep(Duration::from_millis(50));
     }
     panic!(
