@@ -1,0 +1,13 @@
+host := `rustc --print host-tuple`
+
+# Host unit tests, two-node tests, then the Alpine compose suite.
+default: local docker
+
+# Unit tests and the two-node process tests.
+local:
+    cargo test --manifest-path {{source_directory()}}/../Cargo.toml --workspace --exclude sinkd-ui --target {{host}}
+
+# Alpine containers: pair, push, fan-out, delete, conflict, late joiner, restart, share, ignore, ssh.
+docker:
+    just -f {{source_directory()}}/../justfile docker build
+    bash {{source_directory()}}/docker/run.sh

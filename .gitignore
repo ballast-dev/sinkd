@@ -8,12 +8,13 @@ target/
 
 # packaging artifacts
 pkg/artifacts/
+sinkd-ui/pkg/artifacts/
 pkg/**/__gen/
 
 scenario/docker/bin/
 pkg/docker/out/
 
-# local libreflect release tarballs for test-local-docker (temporary)
+# local libreflect release tarballs for the musl Docker build (temporary)
 tar/
 
 # pages assemble

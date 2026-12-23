@@ -1,6 +1,9 @@
 _:
     @just --list
 
+host := `rustc --print host-tuple`
+target_dir := env_var_or_default("CARGO_TARGET_DIR", source_directory() / "../target")
+
 # Release binaries the Linux packages wrap. .cargo/config.toml selects musl.
 bins:
     cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd -p sinkd-srv --release --locked
@@ -38,5 +41,13 @@ brew:
     fi
     mv -f "${bottles[@]}" "$out/"
     printf 'Wrote %s\n' "$out/${bottles[0]##*/}"
+
+# Ad-hoc signed Mac dmg with sinkd, sinkd-srv, and sinkd-ui.
+dmg:
+    cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd -p sinkd-srv -p sinkd-ui --release --locked --target {{host}}
+    SINKD_BIN="{{target_dir}}/{{host}}/release/sinkd" \
+    SINKD_SRV_BIN="{{target_dir}}/{{host}}/release/sinkd-srv" \
+    SINKD_UI_BIN="{{target_dir}}/{{host}}/release/sinkd-ui" \
+    bash {{source_directory()}}/../sinkd-ui/pkg/macos/create.sh
 
 build: arch brew debian

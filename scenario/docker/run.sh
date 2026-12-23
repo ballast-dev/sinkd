@@ -1,5 +1,5 @@
 #!/bin/bash
-# Sync checks against the Alpine containers. Build the image first (just docker-build).
+# Sync checks against the Alpine containers. Build the image first (just docker build).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -216,7 +216,7 @@ if compose exec -T alice sh -c 'command -v reflect >/dev/null'; then
         exit 1
     fi
 else
-    echo "ssh delete: skipped, no reflect binary in the image (use just test-local-docker)"
+    echo "ssh delete: skipped, no reflect binary in the image (use just docker build)"
 fi
 
 echo "scenarios passed"

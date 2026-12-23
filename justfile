@@ -1,4 +1,6 @@
 mod pkg
+mod docker 'scenario/docker'
+mod scenario
 
 _:
     @just --list
@@ -22,51 +24,20 @@ bump PART:
     bump {{PART}} --if-changed-from "$treeish" bump.toml
     just version
 
+host := `rustc --print host-tuple`
+
 lint:
-    cargo clippy --all-targets --all-features --workspace --exclude sinkd-ui -- -D warnings
-
-test-local:
-    cargo test --workspace --exclude sinkd-ui
-
-test-scenario:
-    cargo test -p scenario
-
-test-all:
-    just test-local
-    just test-scenario
+    cargo clippy --all-targets --all-features --workspace --exclude sinkd-ui --target {{host}} -- -D warnings
 
 client HOST:
-    cargo run -p sinkd -- --server {{HOST}} --anchor .
+    cargo run -p sinkd --target {{host}} -- --server {{HOST}} --anchor .
 
 server:
-    cargo run -p sinkd-srv -- --sync-root ~/sinkd-data
+    cargo run -p sinkd-srv --target {{host}} -- --sync-root ~/sinkd-data
 
-target_dir := env_var_or_default("CARGO_TARGET_DIR", justfile_directory() + "/target")
-
-# Static musl binaries, copied where the Alpine image expects them.
-musl:
-    cargo build -p sinkd -p sinkd-srv --release --locked
-    mkdir -p scenario/docker/bin
-    cp {{target_dir}}/x86_64-unknown-linux-musl/release/sinkd scenario/docker/bin/sinkd
-    cp {{target_dir}}/x86_64-unknown-linux-musl/release/sinkd-srv scenario/docker/bin/sinkd-srv
-
-# docker build for musl and scenario
-build: musl
-    docker build -t sinkd-scenario scenario/docker
-
-# Alpine containers: pair, push, fan-out, delete, conflict, late joiner, restart, share, ignore, ssh.
-test: build
-    bash scenario/docker/run.sh
-
-# Static musl binaries built inside a Linux container, from the libreflect tarballs in tar/.
-musl-docker:
-    rm -rf scenario/docker/bin
-    DOCKER_BUILDKIT=1 docker build -f scenario/docker/Dockerfile.build --output scenario/docker/bin .
-
-# Same as test, for hosts without a musl toolchain (macOS).
-test-local-docker: musl-docker
-    docker build -t sinkd-scenario scenario/docker
-    bash scenario/docker/run.sh
+# Host bins, including the desktop window. Overrides the musl default in .cargo/config.toml.
+build:
+    cargo build --workspace --release --locked --target {{host}}
 
 clean:
     cargo clean --workspace
