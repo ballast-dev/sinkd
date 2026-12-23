@@ -17,7 +17,7 @@ use sinkd_core::{
     socket_path, user_name, write_basis, Role, Watch,
 };
 use sinkd_proto::{
-    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, VERSION,
+    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, WatchAnchor, VERSION,
 };
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -226,6 +226,10 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     }
     let mut rescan = tokio::time::interval(Duration::from_secs(30));
     rescan.tick().await;
+
+    if let Err(e) = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches).await {
+        log::warn!("watch list: {e}");
+    }
 
     // Watch events and the 30s rescan miss a clean folder the hub has never
     // seen, including one whose local basis is left over from an older hub.
@@ -485,7 +489,9 @@ async fn sync_anchor(
             Ok(())
         }
         Reply::Failed { message } => Err(message),
-        Reply::Anchors(_) | Reply::Listing { .. } => Err("unexpected reply on sync".into()),
+        Reply::Ok | Reply::Anchors(_) | Reply::Listing { .. } => {
+            Err("unexpected reply on sync".into())
+        }
     }
 }
 
@@ -552,7 +558,9 @@ async fn pull(
         }
         Reply::Behind { head } => Err(format!("unexpected behind {head} on pull")),
         Reply::Failed { message } => Err(message),
-        Reply::Anchors(_) | Reply::Listing { .. } => Err("unexpected reply on sync".into()),
+        Reply::Ok | Reply::Anchors(_) | Reply::Listing { .. } => {
+            Err("unexpected reply on sync".into())
+        }
     }
 }
 
@@ -649,6 +657,38 @@ fn anchor_io_err(path: &Path, err: std::io::Error, config: &Path) -> String {
         path.display(),
         config.display()
     )
+}
+
+async fn report_watch(
+    session: &zenoh::Session,
+    rpc: &str,
+    client_id: &str,
+    secret: &[u8; 32],
+    watches: &[Watch],
+) -> Result<(), String> {
+    let anchors = watches
+        .iter()
+        .map(|watch| WatchAnchor {
+            anchor_id: anchor_id(&watch.path.to_string_lossy()),
+            path: watch.path.display().to_string(),
+            share: watch.share,
+        })
+        .collect();
+    let request = Request {
+        version: VERSION,
+        client_id: client_id.to_string(),
+        secret: *secret,
+        body: Body::Watch {
+            host: hostname(),
+            user: user_name(),
+            anchors,
+        },
+    };
+    match rpc_call(session, rpc, &request).await? {
+        Reply::Ok => Ok(()),
+        Reply::Failed { message } => Err(message),
+        _ => Err("unexpected reply".into()),
+    }
 }
 
 pub(crate) async fn rpc_call(

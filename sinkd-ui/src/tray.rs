@@ -387,7 +387,8 @@ fn mac_icon(mode: Mode, dark: bool) -> Result<tray_icon::Icon, String> {
     if let Some((red, green, blue)) = badge(mode) {
         stamp(&mut pixels, width, height, red, green, blue);
     }
-    tray_icon::Icon::from_rgba_with_scale(pixels, width, height, 2.0).map_err(|error| error.to_string())
+    tray_icon::Icon::from_rgba_with_scale(pixels, width, height, 2.0)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

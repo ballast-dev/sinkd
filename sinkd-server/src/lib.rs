@@ -14,7 +14,7 @@ use sinkd_core::{
 };
 use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
-    Request, VERSION,
+    Request, WatchAnchor, VERSION,
 };
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -67,11 +67,24 @@ struct Recent {
     at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct WatchStore {
+    clients: HashMap<String, DeviceWatch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct DeviceWatch {
+    host: String,
+    keys: Vec<String>,
+}
+
 struct Hub {
     anchors: HashMap<String, Anchor>,
     permits: HashMap<[u8; 16], Permit>,
     peers: HashMap<String, [u8; 32]>,
     sync_root: PathBuf,
+    state_dir: PathBuf,
+    watches: HashMap<String, DeviceWatch>,
     /// One-time code from the web UI, and when it was armed.
     pending: Option<(String, Instant)>,
     pair_gen: watch::Sender<u64>,
@@ -149,6 +162,8 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         permits: HashMap::new(),
         peers: load_peers(&settings.state_dir)?,
         sync_root: settings.sync_root.clone(),
+        state_dir: settings.state_dir.clone(),
+        watches: load_watches(&settings.state_dir)?,
         pending: None,
         pair_gen: pair_tx,
         events: VecDeque::new(),
@@ -408,6 +423,17 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
         Body::Get { anchor_key, path } => {
             get_grant(hub, data_port, &request, anchor_key, path).await
         }
+        Body::Watch {
+            host,
+            user,
+            anchors,
+        } => set_watch(hub, &request, host, user, anchors).await,
+        Body::Drop {
+            anchor_id,
+            user,
+            share,
+            delete,
+        } => drop_watch(hub, &request, anchor_id, user, *share, *delete).await,
     }
 }
 
@@ -841,6 +867,124 @@ async fn handle_data(
     Ok(())
 }
 
+async fn set_watch(
+    hub: &SharedHub,
+    request: &Request,
+    host: &str,
+    user: &str,
+    anchors: &[WatchAnchor],
+) -> Reply {
+    let mut locked = hub.lock().await;
+    if let Err(message) = auth(&mut locked, request) {
+        return Reply::Failed { message };
+    }
+    let keys = anchors
+        .iter()
+        .map(|anchor| anchor_key(user, &anchor.anchor_id, anchor.share))
+        .collect();
+    locked.watches.insert(
+        request.client_id.clone(),
+        DeviceWatch {
+            host: host.to_string(),
+            keys,
+        },
+    );
+    if let Err(message) = save_watches(&locked) {
+        return Reply::Failed { message };
+    }
+    Reply::Ok
+}
+
+async fn drop_watch(
+    hub: &SharedHub,
+    request: &Request,
+    anchor_id: &str,
+    user: &str,
+    share: bool,
+    delete: bool,
+) -> Reply {
+    let mut locked = hub.lock().await;
+    if let Err(message) = auth(&mut locked, request) {
+        return Reply::Failed { message };
+    }
+    let key = anchor_key(user, anchor_id, share);
+    if let Some(device) = locked.watches.get_mut(&request.client_id) {
+        device.keys.retain(|watched| watched != &key);
+    }
+    if let Err(message) = save_watches(&locked) {
+        return Reply::Failed { message };
+    }
+    if delete {
+        if let Err(message) = delete_hub_copy(&mut locked, &key) {
+            return Reply::Failed { message };
+        }
+    }
+    Reply::Ok
+}
+
+pub(crate) fn syncing_hosts(hub: &Hub, key: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = hub
+        .watches
+        .values()
+        .filter(|device| device.keys.iter().any(|watched| watched == key))
+        .map(|device| {
+            if device.host.is_empty() {
+                "a paired device".to_string()
+            } else {
+                device.host.clone()
+            }
+        })
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+pub(crate) fn clear_device_watches(hub: &mut Hub, client_id: &str) -> Result<(), String> {
+    hub.watches.remove(client_id);
+    save_watches(hub)
+}
+
+pub(crate) fn delete_hub_copy(hub: &mut Hub, key: &str) -> Result<(), String> {
+    if key.contains("..") || key.contains('\\') || key.starts_with('/') {
+        return Err("bad anchor".into());
+    }
+    if !syncing_hosts(hub, key).is_empty() {
+        return Err("a device is still syncing this folder".into());
+    }
+    if hub.anchors.remove(key).is_none() {
+        return Err("missing anchor".into());
+    }
+    let dir = hub.sync_root.join(key);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+    let root = hub.sync_root.clone();
+    save_anchors(hub, &root)
+}
+
+fn watches_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("watches.toml")
+}
+
+fn load_watches(state_dir: &Path) -> Result<HashMap<String, DeviceWatch>, String> {
+    let path = watches_file(state_dir);
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let store: WatchStore = toml::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(store.clients)
+}
+
+fn save_watches(hub: &Hub) -> Result<(), String> {
+    let store = WatchStore {
+        clients: hub.watches.clone(),
+    };
+    let text = toml::to_string_pretty(&store).map_err(|e| e.to_string())?;
+    atomic_write(&watches_file(&hub.state_dir), text.as_bytes())
+}
+
 fn anchors_file(sync_root: &Path) -> PathBuf {
     sync_root.join(".sinkd").join("anchors.toml")
 }
@@ -950,6 +1094,88 @@ mod pair_code_test {
             .checked_sub(Duration::from_secs(601))
             .map(|at| ("222222".to_string(), at));
         assert!(take_code(None, &mut pending).is_none());
+    }
+}
+
+#[cfg(test)]
+mod watch_test {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Arc;
+
+    use tokio::sync::{watch, Mutex};
+
+    use super::{delete_hub_copy, save_watches, syncing_hosts, Anchor, DeviceWatch, Hub};
+
+    fn hub(root: &std::path::Path) -> Hub {
+        let (pair_tx, _) = watch::channel(0_u64);
+        Hub {
+            anchors: HashMap::new(),
+            permits: HashMap::new(),
+            peers: HashMap::new(),
+            sync_root: root.to_path_buf(),
+            state_dir: root.join("state"),
+            watches: HashMap::new(),
+            pending: None,
+            pair_gen: pair_tx,
+            events: VecDeque::default(),
+            seen: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn delete_refuses_a_watched_folder_and_removes_an_unwatched_copy() {
+        let root = std::env::temp_dir().join(format!("sinkd-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tony/abc")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("tony/abc/note.txt"), b"hi").unwrap();
+        let mut hub = hub(&root);
+        hub.anchors.insert(
+            "tony/abc".into(),
+            Anchor {
+                generation: 1,
+                path: "/Users/tony/Desktop".into(),
+                user: "tony".into(),
+                share: false,
+                lock: Arc::new(Mutex::new(())),
+            },
+        );
+        hub.watches.insert(
+            "dev".into(),
+            DeviceWatch {
+                host: "macbook".into(),
+                keys: vec!["tony/abc".into()],
+            },
+        );
+        save_watches(&hub).unwrap();
+        assert_eq!(syncing_hosts(&hub, "tony/abc"), ["macbook"]);
+        assert!(delete_hub_copy(&mut hub, "tony/abc").is_err());
+        assert!(root.join("tony/abc/note.txt").exists());
+
+        hub.watches.get_mut("dev").unwrap().keys.clear();
+        delete_hub_copy(&mut hub, "tony/abc").unwrap();
+        assert!(!hub.anchors.contains_key("tony/abc"));
+        assert!(!root.join("tony/abc").exists());
+
+        hub.anchors.insert(
+            "tony/abc".into(),
+            Anchor {
+                generation: 1,
+                path: "/Users/tony/Desktop".into(),
+                user: "tony".into(),
+                share: false,
+                lock: Arc::new(Mutex::new(())),
+            },
+        );
+        hub.watches.insert(
+            "other".into(),
+            DeviceWatch {
+                host: "studio".into(),
+                keys: vec!["tony/abc".into()],
+            },
+        );
+        assert_eq!(syncing_hosts(&hub, "tony/abc"), ["studio"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

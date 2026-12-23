@@ -187,6 +187,8 @@ struct App {
     /// After `l` enters a folder, select the first row once the listing arrives.
     select_first: bool,
     confirm: Option<Vec<Victim>>,
+    /// Folders Save is about to stop syncing. `None` when that confirm is closed.
+    stop_ask: Option<Vec<(String, bool)>>,
     cursor: Point,
     window: iced::Size,
     middle_view: (f32, f32),
@@ -235,6 +237,9 @@ enum Message {
     ShareChosen(Option<std::path::PathBuf>),
     Code(String),
     Save,
+    KeepHubCopy,
+    DeleteHubCopy,
+    CancelStop,
     Revert,
     Pair,
     SetupRole(bool),
@@ -330,6 +335,7 @@ impl App {
             pending_g: false,
             select_first: false,
             confirm: None,
+            stop_ask: None,
             cursor: Point::new(200.0, 200.0),
             window: iced::Size::new(1320.0, 760.0),
             middle_view: (0.0, 400.0),
@@ -574,6 +580,12 @@ impl App {
                 Task::none()
             }
             Message::Save => self.save(),
+            Message::KeepHubCopy => self.commit_save(false),
+            Message::DeleteHubCopy => self.commit_save(true),
+            Message::CancelStop => {
+                self.stop_ask = None;
+                Task::none()
+            }
             Message::Revert => {
                 self.draft = self.saved.clone();
                 Task::none()
@@ -1504,6 +1516,10 @@ impl App {
                 Task::none()
             }
             (Key::Named(Named::Escape), Page::Settings | Page::Preview) => {
+                if self.stop_ask.is_some() {
+                    self.stop_ask = None;
+                    return Task::none();
+                }
                 self.page = Page::Browse;
                 Task::none()
             }
@@ -1692,23 +1708,57 @@ impl App {
             return Task::none();
         }
         self.take_pending();
+        let stopped = stopped_folders(&self.saved, &self.draft);
+        if !stopped.is_empty() {
+            self.stop_ask = Some(stopped);
+            return Task::none();
+        }
+        self.commit_save(false)
+    }
+
+    fn commit_save(&mut self, delete_hub: bool) -> Task<Message> {
+        let stopped = self.stop_ask.take().unwrap_or_default();
         if let Err(error) = config::save(&config::path(), &self.draft) {
             self.note(error, true);
             return Task::none();
         }
         self.saved = self.draft.clone();
-        if !self.running {
-            self.note("Settings saved", false);
-            return self.reload_roots();
-        }
-        self.busy = true;
-        self.after_save = true;
-        self.note("Saved, restarting sinkd so the new anchors apply", false);
+        let running = self.running;
         let manager = self.manager;
-        Task::perform(
-            async move { service::restart(manager).map(|()| "Saved and restarted sinkd".into()) },
-            Message::Done,
-        )
+        if running {
+            self.busy = true;
+            self.after_save = true;
+            self.note("Saved, restarting sinkd so the new anchors apply", false);
+        } else {
+            self.note("Settings saved", false);
+        }
+        let reload = if running {
+            Task::none()
+        } else {
+            self.reload_roots()
+        };
+        Task::batch([
+            reload,
+            Task::perform(
+                async move {
+                    let hub = if stopped.is_empty() {
+                        Ok(())
+                    } else {
+                        drop_stopped(&stopped, delete_hub)
+                    };
+                    if running {
+                        service::restart(manager)?;
+                    }
+                    hub?;
+                    Ok(if running {
+                        "Saved and restarted sinkd".into()
+                    } else {
+                        "Settings saved".into()
+                    })
+                },
+                Message::Done,
+            ),
+        ])
     }
 
     fn take_pending(&mut self) {
@@ -2116,6 +2166,45 @@ fn same_folder(left: &str, right: &str) -> bool {
     sinkd_core::expand(left) == sinkd_core::expand(right)
 }
 
+fn stopped_folders(saved: &Draft, draft: &Draft) -> Vec<(String, bool)> {
+    let mut kept = BTreeSet::new();
+    for anchor in &draft.anchors {
+        kept.insert((sinkd_core::expand(&anchor.path), false));
+    }
+    for share in &draft.shares {
+        kept.insert((sinkd_core::expand(share), true));
+    }
+    let mut stopped = Vec::new();
+    for anchor in &saved.anchors {
+        let path = sinkd_core::expand(&anchor.path);
+        if !kept.contains(&(path, false)) {
+            stopped.push((anchor.path.clone(), false));
+        }
+    }
+    for share in &saved.shares {
+        let path = sinkd_core::expand(share);
+        if !kept.contains(&(path, true)) {
+            stopped.push((share.clone(), true));
+        }
+    }
+    stopped
+}
+
+fn drop_stopped(stopped: &[(String, bool)], delete: bool) -> Result<(), String> {
+    let state = sinkd_core::state_dir("sinkd");
+    runtime::block_on(async {
+        let client = sinkd_client::HubClient::open(None, &state, None).await?;
+        let user = sinkd_core::user_name();
+        for (path, share) in stopped {
+            let expanded = sinkd_core::expand(path);
+            let canon = expanded.canonicalize().unwrap_or(expanded);
+            let id = sinkd_core::anchor_id(&canon.to_string_lossy());
+            client.drop_anchor(id, user.clone(), *share, delete).await?;
+        }
+        client.close().await
+    })
+}
+
 fn drop_hidden(
     gone: &BTreeSet<(String, String)>,
     entries: &mut Vec<HubEntry>,
@@ -2146,7 +2235,8 @@ fn purge_paths(victims: &[Victim]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::same_folder;
+    use super::{same_folder, stopped_folders};
+    use crate::config::{AnchorDraft, Draft};
 
     #[test]
     fn tilde_and_home_are_the_same_folder() {
@@ -2154,5 +2244,31 @@ mod tests {
         let docs = home.join("Documents");
         assert!(same_folder("~/Documents", &docs.to_string_lossy()));
         assert!(!same_folder("~/Documents", "~/Downloads"));
+    }
+
+    #[test]
+    fn stopped_folders_are_the_saved_paths_missing_from_the_draft() {
+        let saved = Draft {
+            anchors: vec![AnchorDraft {
+                path: "/Users/tony/Desktop".into(),
+                ignore: String::new(),
+            }],
+            shares: vec!["/Users/tony/Shared".into()],
+            ..Draft::default()
+        };
+        let draft = Draft {
+            anchors: vec![AnchorDraft {
+                path: "/Users/tony/Downloads".into(),
+                ignore: String::new(),
+            }],
+            ..Draft::default()
+        };
+        assert_eq!(
+            stopped_folders(&saved, &draft),
+            [
+                ("/Users/tony/Desktop".into(), false),
+                ("/Users/tony/Shared".into(), true)
+            ]
+        );
     }
 }
