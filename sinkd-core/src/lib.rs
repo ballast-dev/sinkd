@@ -2,6 +2,7 @@
 
 mod auth;
 mod control;
+mod draft;
 pub mod ignore;
 pub mod manifest;
 mod paths;
@@ -12,7 +13,13 @@ pub use auth::{
     load_peers, remove_peer, save_client_bundle, save_peer, secrets_eq, ClientBundle,
     ServerIdentity,
 };
-pub use control::{notify, serve, socket_path};
+pub use control::{
+    control_sockets, notify, request, serve, socket_path, status_json,
+};
+pub use draft::{
+    client_config_path, load_client_draft, parse_client_draft, render_client_draft,
+    save_client_draft, AnchorDraft, ClientDraft,
+};
 pub use ignore::Rules;
 pub use manifest::{conflict_name, dirty, dirty_with, preserve, scan, scan_with, Manifest};
 pub use paths::{
@@ -252,6 +259,25 @@ fn paths_match(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+pub fn pair_code_path(state: &std::path::Path) -> PathBuf {
+    state.join("pair_code")
+}
+
+pub fn write_pair_code(state: &std::path::Path, code: &str) -> Result<(), String> {
+    atomic_write(&pair_code_path(state), format!("{code}\n").as_bytes())
+}
+
+#[must_use]
+pub fn read_pair_code(state: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(pair_code_path(state)).ok()?;
+    let code: String = text.chars().filter(char::is_ascii_digit).take(6).collect();
+    (code.len() == 6).then_some(code)
+}
+
+pub fn clear_pair_code(state: &std::path::Path) {
+    let _ = std::fs::remove_file(pair_code_path(state));
 }
 
 pub fn remembered_host(state: &std::path::Path) -> Option<String> {

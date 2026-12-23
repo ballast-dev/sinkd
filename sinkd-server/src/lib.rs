@@ -284,6 +284,7 @@ async fn handle_pair(
     };
     eprintln!("pair code {code} for client {client_id}");
     sd_status(&format!("pair code {code}"));
+    let _ = sinkd_core::write_pair_code(state, &code);
     let _clear = ClearStatus;
     write_frame(&mut sock, b"ready").await?;
     let typed = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
@@ -305,6 +306,7 @@ async fn handle_pair(
     write_frame(&mut sock, cert.as_bytes()).await?;
     write_frame(&mut sock, key.as_bytes()).await?;
     write_frame(&mut sock, &secret).await?;
+    sinkd_core::clear_pair_code(state);
     log::info!("paired {client_id}");
     Ok(())
 }

@@ -89,3 +89,55 @@ pub fn notify(path: &Path, cmd: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+/// Paths a running client may have bound: user runtime, system unit, then temp.
+#[must_use]
+pub fn control_sockets() -> Vec<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let user = crate::user_name();
+    let system = PathBuf::from(format!("/run/sinkd-{user}/sinkd.sock"));
+    let temp = std::env::temp_dir().join("sinkd.sock");
+    [
+        runtime.map(|dir| dir.join("sinkd.sock")),
+        Some(system),
+        Some(temp),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+pub fn request(path: &Path, cmd: &str) -> Result<String, String> {
+    use std::io::{BufRead, Write};
+    use std::time::Duration;
+    let mut stream = std::os::unix::net::UnixStream::connect(path)
+        .map_err(|e| format!("{}: {e} (is it running?)", path.display()))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(format!("{cmd}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    std::io::BufReader::new(&stream)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(line)
+}
+
+/// First socket that answers `status` with one JSON line.
+#[must_use]
+pub fn status_json() -> Option<String> {
+    for path in control_sockets() {
+        if let Ok(line) = request(&path, "status") {
+            let line = line.trim();
+            if line.starts_with('{') {
+                return Some(line.to_string());
+            }
+        }
+    }
+    None
+}

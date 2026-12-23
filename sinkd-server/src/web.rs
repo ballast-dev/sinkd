@@ -516,6 +516,7 @@ async fn arm_pair(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Val
     web.hub.lock().await.pending = Some((code.clone(), Instant::now()));
     eprintln!("pair code {code} (web)");
     crate::sd_status(&format!("pair code {code}"));
+    let _ = sinkd_core::write_pair_code(&web.state_dir, &code);
     let host = public_host(&headers);
     let host = if host.contains(':') {
         format!("[{host}]")

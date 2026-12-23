@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=sinkd
+Comment=Keep sinkd in the system tray
+Exec=sinkd-ui --tray
+Icon=sinkd-ui
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true

@@ -20,3 +20,8 @@ rustflags = [
 CC_x86_64_unknown_linux_musl = "musl-gcc"
 CC_aarch64_unknown_linux_musl = "musl-gcc"
 PKG_CONFIG_ALLOW_CROSS = "1"
+
+# iced 0.14 still pulls block 0.1.6 on macOS. Hide that future-incompat notice
+# until the GUI stack moves off the old metal/block crates.
+[future-incompat-report]
+frequency = "never"

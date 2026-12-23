@@ -13,6 +13,12 @@ sinkd \- watch folders and sync them to a sinkd hub
 .br
 .B sinkd reload
 .br
+.B sinkd pause
+.br
+.B sinkd resume
+.br
+.B sinkd status
+.br
 .B sinkd ssh
 .I user@host:/path/
 .B \-\-anchor
@@ -81,6 +87,19 @@ to exit.
 Ask the running
 .B sinkd
 to reload. New folders are not picked up yet; stop it and start it again.
+.TP
+.B pause
+Ask the running
+.B sinkd
+to pause sync.
+.TP
+.B resume
+Ask the running
+.B sinkd
+to resume sync.
+.TP
+.B status
+Print one JSON line from the running client.
 .TP
 .BI ssh " user@host:/path/"
 One libreflect copy over SSH. Does not pair, watch, or use the hub.
