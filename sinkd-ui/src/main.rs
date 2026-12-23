@@ -25,8 +25,8 @@ use iced::{window, Alignment, Element, Length, Point, Subscription, Task, Theme}
 use config::{AnchorDraft, Draft};
 use icon::{icon, Icon};
 use listing::{
-    base_name, child, collapse_trail, crumbs, parent, sort_entries, CrumbTrail, HubAnchor, HubDir,
-    HubEntry, SortKey,
+    base_name, child, client_dir, client_ignore, client_roots, collapse_trail, crumbs, parent,
+    sort_entries, CrumbTrail, HubAnchor, HubDir, HubEntry, SortKey,
 };
 
 fn title(app: &App, _window: window::Id) -> String {
@@ -130,6 +130,12 @@ pub(crate) enum BrowseLevel {
     Anchor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowseSource {
+    Client,
+    Hub,
+}
+
 pub(crate) struct ContextMenu {
     pub name: String,
     pub at: Point,
@@ -173,6 +179,7 @@ struct App {
     loading: bool,
     list_error: Option<String>,
     hub: Vec<HubAnchor>,
+    source: BrowseSource,
     level: BrowseLevel,
     parent_entries: Option<Vec<HubEntry>>,
     parent_for: Option<String>,
@@ -211,8 +218,8 @@ struct App {
     /// `Some(true)` when this machine is the hub. `None` until the first-run choice.
     setup_hub: Option<bool>,
     hub_code: String,
-    /// After a settings save, keep listing until the hub shows the new folders.
-    await_hub: Option<Instant>,
+    /// Settings save restarted the daemon; refresh the folder list when that finishes.
+    after_save: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -259,6 +266,7 @@ enum Message {
     Vim(bool),
     MarkdownSource(bool),
     Hub,
+    Source(BrowseSource),
     Pointer(Point),
     Resize(iced::Size),
     PaneScroll(bool, f32, f32),
@@ -329,7 +337,12 @@ impl App {
             loading: true,
             list_error: None,
             hub: Vec::new(),
-            level: BrowseLevel::Anchor,
+            source: if config::load_hub() {
+                BrowseSource::Hub
+            } else {
+                BrowseSource::Client
+            },
+            level: BrowseLevel::Hub,
             parent_entries: None,
             parent_for: None,
             parent_gen: 0,
@@ -362,8 +375,10 @@ impl App {
             show_in: None,
             setup_hub: None,
             hub_code: String::new(),
-            await_hub: None,
+            after_save: false,
         };
+        let source = app.source;
+        let draft = app.saved.clone();
         let hidden = std::env::args().any(|arg| arg == "--tray");
         let open = if hidden {
             Task::none()
@@ -380,7 +395,10 @@ impl App {
                     async { service::running(service::detect()) },
                     Message::Running,
                 ),
-                Task::perform(async { fetch(true, None, String::new()) }, Message::Listed),
+                Task::perform(
+                    async move { fetch(source, draft, true, None, String::new()) },
+                    Message::Listed,
+                ),
             ]),
         )
     }
@@ -413,20 +431,6 @@ impl App {
                     if let Some(code) = daemon::hub_code() {
                         self.hub_code = code;
                     }
-                }
-                if self
-                    .await_hub
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
-                    && !self.loading
-                    && !self.hub_ready()
-                {
-                    return self.update(Message::Refresh);
-                }
-                if self
-                    .await_hub
-                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(30))
-                {
-                    self.await_hub = None;
                 }
                 Task::none()
             }
@@ -653,14 +657,17 @@ impl App {
                 self.browse(message)
             }
             Message::Hub => self.go_hub(),
+            Message::Source(source) => self.set_source(source),
             Message::Refresh => {
                 if self.level == BrowseLevel::Hub {
                     if self.loading {
                         return Task::none();
                     }
                     self.loading = true;
+                    let source = self.source;
+                    let draft = self.saved.clone();
                     return Task::perform(
-                        async { fetch(true, None, String::new()) },
+                        async move { fetch(source, draft, true, None, String::new()) },
                         Message::Listed,
                     );
                 }
@@ -955,11 +962,11 @@ impl App {
                         self.hub_code = code;
                     }
                 }
-                // Saving settings restarts sinkd; keep listing until the hub shows the new folders.
-                if ok && self.running {
-                    self.await_hub = Some(Instant::now());
-                    self.update(Message::Refresh)
+                if ok && self.after_save {
+                    self.after_save = false;
+                    self.reload_roots()
                 } else {
+                    self.after_save = false;
                     Task::none()
                 }
             }
@@ -980,9 +987,6 @@ impl App {
                     self.gone
                         .retain(|(key, rel)| !rel.is_empty() || keys.contains(key));
                     self.hub = anchors;
-                    if self.await_hub.is_some() && self.hub_ready() {
-                        self.await_hub = None;
-                    }
                     self.hub
                         .retain(|anchor| !self.gone.contains(&(anchor.key.clone(), String::new())));
                     let gone = self
@@ -1075,7 +1079,7 @@ impl App {
     }
 
     fn hidden_crumbs(&self) -> Vec<(String, String)> {
-        let mut trail = vec![("hub".to_string(), String::new())];
+        let mut trail = Vec::new();
         if self.level == BrowseLevel::Anchor {
             if !self.selected_path.is_empty() {
                 trail.push((base_name(&self.selected_path).to_string(), String::new()));
@@ -1115,6 +1119,25 @@ impl App {
         Task::none()
     }
 
+    fn reload_roots(&mut self) -> Task<Message> {
+        self.hub.clear();
+        self.loading = false;
+        self.show_hub(None)
+    }
+
+    fn set_source(&mut self, source: BrowseSource) -> Task<Message> {
+        if self.source == source {
+            return Task::none();
+        }
+        self.source = source;
+        config::save_hub(source == BrowseSource::Hub);
+        self.marks.clear();
+        self.gone.clear();
+        self.hub.clear();
+        self.loading = false;
+        self.show_hub(None)
+    }
+
     fn go_hub(&mut self) -> Task<Message> {
         self.show_hub(self.selected.clone())
     }
@@ -1133,7 +1156,12 @@ impl App {
         self.row = row
             .filter(|key| self.hub.iter().any(|anchor| &anchor.key == key))
             .or_else(|| self.hub.first().map(|anchor| anchor.key.clone()));
-        self.load_hub_peek()
+        let peek = self.load_hub_peek();
+        if self.hub.is_empty() && !self.loading {
+            Task::batch([peek, self.update(Message::Refresh)])
+        } else {
+            peek
+        }
     }
 
     /// A left-pane row that is not the folder currently open. Show the parent in the center with this row selected, and preview it on the right.
@@ -1155,9 +1183,14 @@ impl App {
         self.dir = parent_dir;
         self.row = Some(id);
         self.loading = true;
+        let source = self.source;
+        let draft = self.saved.clone();
         let key = self.selected.clone();
         let dir = self.dir.clone();
-        Task::perform(async move { fetch(false, key, dir) }, Message::Listed)
+        Task::perform(
+            async move { fetch(source, draft, false, key, dir) },
+            Message::Listed,
+        )
     }
 
     fn load_hub_peek(&mut self) -> Task<Message> {
@@ -1172,9 +1205,11 @@ impl App {
         self.peek = None;
         self.peek_for = Some(key.clone());
         self.shown = preview::Shown::Off;
+        let source = self.source;
+        let draft = self.saved.clone();
         Task::perform(
             async move {
-                fetch(false, Some(key), String::new()).and_then(|fetched| {
+                fetch(source, draft, false, Some(key), String::new()).and_then(|fetched| {
                     fetched
                         .dir
                         .map(|dir| dir.entries)
@@ -1200,10 +1235,12 @@ impl App {
         self.parent_gen = self.parent_gen.wrapping_add(1);
         let gen = self.parent_gen;
         self.parent_for = Some(parent_dir.clone());
+        let source = self.source;
+        let draft = self.saved.clone();
         let key = self.selected.clone();
         Task::perform(
             async move {
-                fetch(false, key, parent_dir).and_then(|fetched| {
+                fetch(source, draft, false, key, parent_dir).and_then(|fetched| {
                     fetched
                         .dir
                         .map(|dir| dir.entries)
@@ -1799,10 +1836,10 @@ impl App {
         self.saved = self.draft.clone();
         if !self.running {
             self.note("Settings saved", false);
-            return Task::none();
+            return self.reload_roots();
         }
-        self.await_hub = Some(Instant::now());
         self.busy = true;
+        self.after_save = true;
         self.note("Saved, restarting sinkd so the new anchors apply", false);
         let manager = self.manager;
         Task::perform(
@@ -1837,19 +1874,6 @@ impl App {
             self.draft.shares.push(share);
         }
         self.new_share.clear();
-    }
-
-    fn hub_ready(&self) -> bool {
-        self.saved
-            .anchors
-            .iter()
-            .map(|anchor| anchor.path.as_str())
-            .chain(self.saved.shares.iter().map(String::as_str))
-            .all(|path| {
-                self.hub
-                    .iter()
-                    .any(|anchor| same_folder(&anchor.path, path))
-            })
     }
 
     fn show_window(&mut self, pair: bool) -> Task<Message> {
@@ -1990,9 +2014,14 @@ impl App {
             _ => return Task::none(),
         }
         self.loading = true;
+        let source = self.source;
+        let draft = self.saved.clone();
         let key = self.selected.clone();
         let dir = self.dir.clone();
-        Task::perform(async move { fetch(anchors, key, dir) }, Message::Listed)
+        Task::perform(
+            async move { fetch(source, draft, anchors, key, dir) },
+            Message::Listed,
+        )
     }
 
     fn preview_meta(&self) -> String {
@@ -2032,11 +2061,13 @@ impl App {
             self.shown = preview::Shown::Off;
             self.peek = None;
             self.peek_for = Some(name.clone());
+            let source = self.source;
+            let draft = self.saved.clone();
             let key = self.selected.clone();
             let dir = child(&self.dir, &name);
             return Task::perform(
                 async move {
-                    fetch(false, key, dir).and_then(|fetched| {
+                    fetch(source, draft, false, key, dir).and_then(|fetched| {
                         fetched
                             .dir
                             .map(|dir| dir.entries)
@@ -2055,6 +2086,13 @@ impl App {
                 async move { preview::load(&name, &entry, local.as_deref()) },
                 move |result| Message::PreviewReady(gen, result),
             );
+        }
+        if self.source == BrowseSource::Client {
+            self.shown = preview::Shown::Note {
+                title: name,
+                detail: "Not on this machine".into(),
+            };
+            return Task::none();
         }
         let Some(key) = self.selected.clone() else {
             return Task::none();
@@ -2083,6 +2121,9 @@ impl App {
     }
 
     fn start_download(&mut self) -> Task<Message> {
+        if self.source == BrowseSource::Client {
+            return Task::none();
+        }
         self.download_queue.clear();
         if !self.marks.is_empty() {
             for (key, rel) in &self.marks {
@@ -2286,12 +2327,20 @@ impl App {
             Page::Browse if self.level == BrowseLevel::Anchor && self.head.is_some() => {
                 let dirs = self.entries.iter().filter(|entry| entry.dir).count();
                 let files = self.entries.len() - dirs;
-                format!(
-                    "head {}  ·  {dirs} {}, {files} {}",
-                    self.head.unwrap_or(0),
-                    plural(dirs, "folder"),
-                    plural(files, "file")
-                )
+                if self.source == BrowseSource::Client {
+                    format!(
+                        "{dirs} {}, {files} {}",
+                        plural(dirs, "folder"),
+                        plural(files, "file")
+                    )
+                } else {
+                    format!(
+                        "head {}  ·  {dirs} {}, {files} {}",
+                        self.head.unwrap_or(0),
+                        plural(dirs, "folder"),
+                        plural(files, "file")
+                    )
+                }
             }
             Page::Settings => config::path().display().to_string(),
             _ => String::new(),
@@ -2336,7 +2385,24 @@ fn open(path: String) -> Task<Message> {
     )
 }
 
-fn fetch(anchors: bool, key: Option<String>, dir: String) -> Result<Fetched, String> {
+fn fetch(
+    source: BrowseSource,
+    draft: Draft,
+    anchors: bool,
+    key: Option<String>,
+    dir: String,
+) -> Result<Fetched, String> {
+    if source == BrowseSource::Client {
+        let anchors = anchors.then(|| client_roots(&draft));
+        let dir = match key {
+            None => None,
+            Some(key) => {
+                let extra = client_ignore(&draft, &key);
+                Some(client_dir(Path::new(&key), &dir, &extra)?)
+            }
+        };
+        return Ok(Fetched { anchors, dir });
+    }
     let anchors = if anchors {
         Some(daemon::anchors()?)
     } else {
@@ -2347,6 +2413,15 @@ fn fetch(anchors: bool, key: Option<String>, dir: String) -> Result<Fetched, Str
         Some(key) => Some(daemon::list_dir(&key, &dir)?),
     };
     Ok(Fetched { anchors, dir })
+}
+
+impl BrowseSource {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Hub => "hub",
+        }
+    }
 }
 
 fn same_folder(left: &str, right: &str) -> bool {

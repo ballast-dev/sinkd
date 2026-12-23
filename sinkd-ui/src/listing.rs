@@ -1,6 +1,13 @@
 //! Hub listing display: sort, crumbs, sizes. Wire types come from `sinkd_proto`.
+//! Client browse reads the same row shape from local disk.
+
+use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use sinkd_client::{AnchorInfo, EntryInfo};
+use sinkd_core::Rules;
+
+use crate::config::{self, Draft};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubAnchor {
@@ -46,6 +53,78 @@ impl From<EntryInfo> for HubEntry {
 pub struct HubDir {
     pub head: u64,
     pub entries: Vec<HubEntry>,
+}
+
+/// Saved anchors and shares, keyed by the expanded local path.
+pub fn client_roots(draft: &Draft) -> Vec<HubAnchor> {
+    let mut out = Vec::new();
+    for anchor in &draft.anchors {
+        out.push(local_root(&anchor.path, false));
+    }
+    for share in &draft.shares {
+        out.push(local_root(share, true));
+    }
+    out
+}
+
+pub fn client_ignore(draft: &Draft, key: &str) -> Vec<String> {
+    draft
+        .anchors
+        .iter()
+        .find(|anchor| sinkd_core::expand(&anchor.path) == Path::new(key))
+        .map(|anchor| config::ignore_list(&anchor.ignore))
+        .unwrap_or_default()
+}
+
+/// One local folder, with the same skips the hub listing uses.
+pub fn client_dir(root: &Path, dir: &str, extra: &[String]) -> Result<HubDir, String> {
+    let folder = if dir.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(dir)
+    };
+    let rules = Rules::load(root, extra);
+    let mut entries = Vec::new();
+    let read = std::fs::read_dir(&folder).map_err(|error| error.to_string())?;
+    for item in read.flatten() {
+        let Ok(kind) = item.file_type() else {
+            continue;
+        };
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.contains(".sinkd-conflict-") {
+            continue;
+        }
+        let child = child(dir, &name);
+        let is_dir = kind.is_dir();
+        if rules.ignored(&child, is_dir) {
+            continue;
+        }
+        let meta = item.metadata().ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| i64::try_from(duration.as_secs()).unwrap_or(0));
+        entries.push(HubEntry {
+            dir: is_dir,
+            name,
+            size: meta.map_or(0, |meta| meta.len()),
+            mtime,
+        });
+    }
+    Ok(HubDir { head: 0, entries })
+}
+
+fn local_root(path: &str, share: bool) -> HubAnchor {
+    let expanded = sinkd_core::expand(path);
+    let key = expanded.to_string_lossy().into_owned();
+    HubAnchor {
+        key: key.clone(),
+        path: key,
+        user: String::new(),
+        share,
+        head: 0,
+    }
 }
 
 pub fn child(dir: &str, name: &str) -> String {
@@ -232,6 +311,22 @@ mod tests {
             collapse_trail(vec![("hub".into(), String::new())]),
             CrumbTrail::Full(_)
         ));
+    }
+
+    #[test]
+    fn client_dir_skips_ignored_and_dotfiles() {
+        let root = std::env::temp_dir().join(format!("sinkd-ui-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::write(root.join("keep/a.txt"), "a").unwrap();
+        std::fs::write(root.join("skip.log"), "x").unwrap();
+        std::fs::write(root.join(".hidden"), "x").unwrap();
+        let listed = client_dir(&root, "", &["*.log".into()]).unwrap();
+        let names: Vec<_> = listed.entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&"keep"));
+        assert!(!names.contains(&"skip.log"));
+        assert!(!names.contains(&".hidden"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

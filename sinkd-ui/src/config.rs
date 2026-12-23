@@ -13,6 +13,7 @@ use sinkd_core::{
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct Ui {
     vim: Option<bool>,
+    hub: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -49,6 +50,21 @@ pub fn save_vim(on: bool) {
     let mut ui = read_ui();
     ui.vim = Some(on);
     write_ui(&ui);
+}
+
+/// Hub browse. First launch stays on the client folders.
+pub fn load_hub() -> bool {
+    read_ui().hub.unwrap_or(false)
+}
+
+pub fn save_hub(on: bool) {
+    let mut ui = read_ui();
+    ui.hub = Some(on);
+    write_ui(&ui);
+}
+
+pub fn ignore_list(text: &str) -> Vec<String> {
+    split_ignore(text)
 }
 
 fn read_ui() -> Ui {
