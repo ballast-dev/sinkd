@@ -157,7 +157,7 @@ async function loadDash() {
     data.anchors.map((anchor) => [
       esc(anchor.key),
       esc(anchor.path),
-      `${esc(bytes(anchor.bytes))} · ${esc(anchor.folders)} folders${anchor.share ? " · shared" : ""}`,
+      `<span class="size">${esc(bytes(anchor.bytes))} · ${esc(anchor.folders)} folders${anchor.share ? " · shared" : ""}</span>`,
       `<button class="danger" data-forget="${esc(anchor.key)}" type="button">Forget</button>`,
     ]),
   );
@@ -393,10 +393,10 @@ async function renderBrowse() {
   app.innerHTML = `
     <header class="browse-bar">
       <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
-      <button id="up" type="button">Up</button>
+      <button id="up" type="button" aria-label="Up">↑</button>
       <div id="crumbs" class="crumbs"></div>
       <div class="row">
-        <button id="home" type="button">Hub</button>
+        <button id="home" type="button">Dashboard</button>
         <button id="logout" type="button">Sign out</button>
       </div>
     </header>
@@ -453,7 +453,7 @@ async function paintBrowse() {
 
   if (!browse.group) {
     const names = groups().map((name) => ({ name, dir: true }));
-    parentEl.innerHTML = `<p class="muted pad">hub</p>`;
+    parentEl.innerHTML = `<p class="root pad">hub</p>`;
     currentEl.innerHTML = fileRows(names, browse.row, "No users yet.");
     bindColumn(currentEl, pickCurrent, openRow);
     await paintPreview(previewEl, browse.row ? anchorsOf(browse.row).map((anchor) => ({
