@@ -24,6 +24,20 @@ main {
   padding: 28px 20px 64px;
 }
 
+body.browse {
+  height: 100vh;
+  overflow: hidden;
+}
+
+body.browse main {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
 h1 { font-size: 22px; font-weight: 600; margin: 0; }
 h1.brand { display: flex; align-items: center; gap: 8px; }
 h2 { font-size: 15px; font-weight: 600; margin: 0 0 12px; }
@@ -33,6 +47,31 @@ header {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 22px;
+}
+
+header.browse-bar {
+  gap: 10px;
+  margin: 0;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.crumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  white-space: nowrap;
+}
+
+.crumbs button {
+  background: transparent;
+  border: 0;
+  padding: 4px 2px;
+  color: var(--text);
 }
 
 section {
@@ -66,20 +105,47 @@ table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 500; }
 a { color: var(--accent); text-decoration: none; }
+a.primary-link { display: inline-block; padding: 8px 12px; border-radius: 8px; background: #1e4a36; border: 1px solid #2f6b4e; }
 
-.tree { font-size: 14px; }
-.branch { margin: 2px 0; }
-.twist {
-  background: transparent;
-  border: 0;
-  padding: 3px 0;
-  text-align: left;
+.cols {
+  display: flex;
+  flex: 1;
+  min-height: 0;
 }
-.kids { margin-left: 16px; }
-.leaf { padding: 3px 0 3px 18px; }
+
+.col {
+  overflow: auto;
+  min-width: 0;
+  background: var(--panel);
+}
+
+.col.parent { width: 22%; border-right: 1px solid var(--line); }
+.col.current { flex: 1; border-right: 1px solid var(--line); }
+.col.preview { width: 32%; }
+
+.file {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  padding: 7px 12px;
+}
+
+.file.on { background: #243028; }
+.pad { padding: 12px; }
+.preview-file { padding: 16px; }
 
 .qr { background: white; padding: 8px; border-radius: 8px; display: inline-block; }
 .qr svg { display: block; }
 .error { color: var(--danger); }
 .ok { color: var(--accent); }
 .gate { max-width: 380px; margin: 12vh auto; }
+
+@media (max-width: 800px) {
+  .col.parent, .col.preview { display: none; }
+  .col.current { border-right: 0; }
+}
