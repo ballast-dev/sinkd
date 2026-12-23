@@ -25,8 +25,8 @@ use iced::{window, Alignment, Element, Length, Point, Subscription, Task, Theme}
 use config::{AnchorDraft, Draft};
 use icon::{icon, Icon};
 use listing::{
-    base_name, child, client_dir, client_ignore, client_roots, collapse_trail, crumbs, parent,
-    sort_entries, CrumbTrail, HubAnchor, HubDir, HubEntry, SortKey,
+    base_name, child, client_dir, client_ignore, client_roots, collapse_trail, crumb_head,
+    local_crumbs, parent, sort_entries, CrumbTrail, HubAnchor, HubDir, HubEntry, SortKey,
 };
 
 fn title(app: &App, _window: window::Id) -> String {
@@ -130,12 +130,6 @@ pub(crate) enum BrowseLevel {
     Anchor,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BrowseSource {
-    Client,
-    Hub,
-}
-
 pub(crate) struct ContextMenu {
     pub name: String,
     pub at: Point,
@@ -179,7 +173,6 @@ struct App {
     loading: bool,
     list_error: Option<String>,
     hub: Vec<HubAnchor>,
-    source: BrowseSource,
     level: BrowseLevel,
     parent_entries: Option<Vec<HubEntry>>,
     parent_for: Option<String>,
@@ -198,8 +191,6 @@ struct App {
     window: iced::Size,
     middle_view: (f32, f32),
     parent_view: (f32, f32),
-    download_queue: Vec<(String, String, String, bool)>,
-    download_dest: Option<std::path::PathBuf>,
     selected: Option<String>,
     selected_path: String,
     dir: String,
@@ -212,9 +203,6 @@ struct App {
     row: Option<String>,
     shown: preview::Shown,
     preview_gen: u64,
-    /// Bytes of a download in flight, when reflect has reported a total.
-    transfer: Option<(String, u64, u64)>,
-    show_in: Option<String>,
     /// `Some(true)` when this machine is the hub. `None` until the first-run choice.
     setup_hub: Option<bool>,
     hub_code: String,
@@ -261,12 +249,10 @@ enum Message {
     Enter(String),
     Select(String),
     Open(String),
-    OpenHere,
     Sort(SortKey),
     Vim(bool),
     MarkdownSource(bool),
     Hub,
-    Source(BrowseSource),
     Pointer(Point),
     Resize(iced::Size),
     PaneScroll(bool, f32, f32),
@@ -278,7 +264,6 @@ enum Message {
     ClearMarks,
     PhaseHint,
     ToggleCrumbMenu,
-    DownloadNamed(String),
     AskDelete,
     AskDeleteRow(String),
     CancelDelete,
@@ -289,10 +274,6 @@ enum Message {
     ParentListed(u64, Result<Vec<HubEntry>, String>),
     PreviewReady(u64, Result<preview::Loaded, String>),
     PeekListed(u64, Result<Vec<HubEntry>, String>),
-    Download,
-    DownloadChosen(Option<std::path::PathBuf>),
-    Transfer(Result<daemon::GetUpdate, String>),
-    ShowIn,
     Dismiss,
     Done(Result<String, String>),
     Listed(Result<Fetched, String>),
@@ -337,11 +318,6 @@ impl App {
             loading: true,
             list_error: None,
             hub: Vec::new(),
-            source: if config::load_hub() {
-                BrowseSource::Hub
-            } else {
-                BrowseSource::Client
-            },
             level: BrowseLevel::Hub,
             parent_entries: None,
             parent_for: None,
@@ -358,8 +334,6 @@ impl App {
             window: iced::Size::new(1320.0, 760.0),
             middle_view: (0.0, 400.0),
             parent_view: (0.0, 400.0),
-            download_queue: Vec::new(),
-            download_dest: None,
             selected: None,
             selected_path: String::new(),
             dir: String::new(),
@@ -371,13 +345,10 @@ impl App {
             row: None,
             shown: preview::Shown::Off,
             preview_gen: 0,
-            transfer: None,
-            show_in: None,
             setup_hub: None,
             hub_code: String::new(),
             after_save: false,
         };
-        let source = app.source;
         let draft = app.saved.clone();
         let hidden = std::env::args().any(|arg| arg == "--tray");
         let open = if hidden {
@@ -396,7 +367,7 @@ impl App {
                     Message::Running,
                 ),
                 Task::perform(
-                    async move { fetch(source, draft, true, None, String::new()) },
+                    async move { fetch(draft, true, None, String::new()) },
                     Message::Listed,
                 ),
             ]),
@@ -657,17 +628,15 @@ impl App {
                 self.browse(message)
             }
             Message::Hub => self.go_hub(),
-            Message::Source(source) => self.set_source(source),
             Message::Refresh => {
                 if self.level == BrowseLevel::Hub {
                     if self.loading {
                         return Task::none();
                     }
                     self.loading = true;
-                    let source = self.source;
                     let draft = self.saved.clone();
                     return Task::perform(
-                        async move { fetch(source, draft, true, None, String::new()) },
+                        async move { fetch(draft, true, None, String::new()) },
                         Message::Listed,
                     );
                 }
@@ -788,29 +757,10 @@ impl App {
                 config::save_vim(on);
                 Task::none()
             }
-            Message::DownloadNamed(name) => {
-                self.menu = None;
-                self.row = Some(name);
-                self.start_download()
-            }
             Message::Open(name) => match self.local(Some(&name)) {
                 Some(path) => open(path),
                 None => {
                     self.note(format!("{name} is not on this machine"), true);
-                    Task::none()
-                }
-            },
-            Message::OpenHere => match self.local(None).or_else(|| {
-                Path::new(&self.selected_path)
-                    .exists()
-                    .then(|| self.selected_path.clone())
-            }) {
-                Some(path) => open(path),
-                None => {
-                    self.note(
-                        format!("{} is not on this machine", self.selected_path),
-                        true,
-                    );
                     Task::none()
                 }
             },
@@ -878,59 +828,6 @@ impl App {
                     },
                 };
                 Task::none()
-            }
-            Message::Download => self.start_download(),
-            Message::DownloadChosen(path) => {
-                if path.is_none() {
-                    self.download_queue.clear();
-                    self.download_dest = None;
-                    return Task::none();
-                }
-                self.download_dest = path;
-                self.start_next_download()
-            }
-            Message::Transfer(update) => {
-                match update {
-                    Ok(daemon::GetUpdate::Progress { bytes, total }) => {
-                        if let Some((_, at, of)) = &mut self.transfer {
-                            *at = bytes;
-                            *of = total;
-                        }
-                    }
-                    Ok(daemon::GetUpdate::Done { files, bytes }) => {
-                        let name = self
-                            .transfer
-                            .take()
-                            .map(|(name, _, _)| name)
-                            .unwrap_or_default();
-                        if !self.download_queue.is_empty() {
-                            self.download_queue.remove(0);
-                        }
-                        if self.download_queue.is_empty() {
-                            self.download_dest = None;
-                            self.note(
-                                format!(
-                                    "Downloaded {name}: {files} files, {}",
-                                    listing::size_text(bytes)
-                                ),
-                                false,
-                            );
-                        } else {
-                            return self.start_next_download();
-                        }
-                    }
-                    Err(error) => {
-                        self.transfer = None;
-                        self.note(error, true);
-                    }
-                }
-                Task::none()
-            }
-            Message::ShowIn => {
-                let Some(path) = self.show_in.clone() else {
-                    return Task::none();
-                };
-                open(path)
             }
             Message::Sort(key) => {
                 self.sort = if self.sort.0 == key {
@@ -1002,11 +899,6 @@ impl App {
                     }
                 }
                 if let Some(dir) = fetched.dir {
-                    if self.head != Some(dir.head) {
-                        if let Some(key) = &self.selected {
-                            preview::drop_old(key, dir.head);
-                        }
-                    }
                     self.head = Some(dir.head);
                     let names: Vec<_> =
                         dir.entries.iter().map(|entry| entry.name.clone()).collect();
@@ -1068,6 +960,14 @@ impl App {
     }
 
     fn hub_path(&self, name: &str) -> String {
+        if self.level == BrowseLevel::Hub {
+            return self
+                .hub
+                .iter()
+                .find(|anchor| anchor.key == name)
+                .map(|anchor| anchor.path.clone())
+                .unwrap_or_else(|| name.to_string());
+        }
         let mut path = self.selected_path.clone();
         if !self.dir.is_empty() {
             path.push('/');
@@ -1079,14 +979,11 @@ impl App {
     }
 
     fn hidden_crumbs(&self) -> Vec<(String, String)> {
-        let mut trail = Vec::new();
-        if self.level == BrowseLevel::Anchor {
-            if !self.selected_path.is_empty() {
-                trail.push((base_name(&self.selected_path).to_string(), String::new()));
-            }
-            trail.extend(crumbs("", &self.dir).into_iter().skip(1));
+        if self.level != BrowseLevel::Anchor || self.selected_path.is_empty() {
+            return Vec::new();
         }
-        match collapse_trail(trail) {
+        let trail = local_crumbs(&self.selected_path, &self.dir);
+        match collapse_trail(trail, crumb_head(&self.selected_path)) {
             CrumbTrail::Collapsed { hidden, .. } => hidden,
             _ => Vec::new(),
         }
@@ -1120,19 +1017,6 @@ impl App {
     }
 
     fn reload_roots(&mut self) -> Task<Message> {
-        self.hub.clear();
-        self.loading = false;
-        self.show_hub(None)
-    }
-
-    fn set_source(&mut self, source: BrowseSource) -> Task<Message> {
-        if self.source == source {
-            return Task::none();
-        }
-        self.source = source;
-        config::save_hub(source == BrowseSource::Hub);
-        self.marks.clear();
-        self.gone.clear();
         self.hub.clear();
         self.loading = false;
         self.show_hub(None)
@@ -1183,12 +1067,11 @@ impl App {
         self.dir = parent_dir;
         self.row = Some(id);
         self.loading = true;
-        let source = self.source;
         let draft = self.saved.clone();
         let key = self.selected.clone();
         let dir = self.dir.clone();
         Task::perform(
-            async move { fetch(source, draft, false, key, dir) },
+            async move { fetch(draft, false, key, dir) },
             Message::Listed,
         )
     }
@@ -1205,11 +1088,10 @@ impl App {
         self.peek = None;
         self.peek_for = Some(key.clone());
         self.shown = preview::Shown::Off;
-        let source = self.source;
         let draft = self.saved.clone();
         Task::perform(
             async move {
-                fetch(source, draft, false, Some(key), String::new()).and_then(|fetched| {
+                fetch(draft, false, Some(key), String::new()).and_then(|fetched| {
                     fetched
                         .dir
                         .map(|dir| dir.entries)
@@ -1235,12 +1117,11 @@ impl App {
         self.parent_gen = self.parent_gen.wrapping_add(1);
         let gen = self.parent_gen;
         self.parent_for = Some(parent_dir.clone());
-        let source = self.source;
         let draft = self.saved.clone();
         let key = self.selected.clone();
         Task::perform(
             async move {
-                fetch(source, draft, false, key, parent_dir).and_then(|fetched| {
+                fetch(draft, false, key, parent_dir).and_then(|fetched| {
                     fetched
                         .dir
                         .map(|dir| dir.entries)
@@ -1249,23 +1130,6 @@ impl App {
             },
             move |result| Message::ParentListed(gen, result),
         )
-    }
-
-    fn start_next_download(&mut self) -> Task<Message> {
-        let Some(base) = self.download_dest.clone() else {
-            return Task::none();
-        };
-        let Some((key, rel, name, dir)) = self.download_queue.first().cloned() else {
-            return Task::none();
-        };
-        let out = if dir {
-            base.join(&name)
-        } else {
-            base.join(rel.rsplit_once('/').map(|(_, file)| file).unwrap_or(&name))
-        };
-        self.show_in = out.parent().map(|path| path.to_string_lossy().into_owned());
-        self.transfer = Some((name, 0, 0));
-        Task::stream(daemon::get(key, rel, out)).map(Message::Transfer)
     }
 
     fn open_peek(&mut self, name: String) -> Task<Message> {
@@ -1648,7 +1512,6 @@ impl App {
             }
             (Key::Named(Named::Delete), Page::Browse) => self.ask_delete(None),
             (Key::Named(Named::Space), Page::Browse) if self.vim => self.update(Message::Mark),
-            (Key::Character("d"), _) if command => self.start_download(),
             (Key::Character("s"), Page::Settings) if command => self.save(),
             (Key::Named(Named::Backspace), Page::Browse) => {
                 if self.level == BrowseLevel::Anchor && self.dir.is_empty() {
@@ -1895,7 +1758,12 @@ impl App {
         let Some(hub) = self.setup_hub else {
             return Task::none();
         };
-        if self.draft.anchors.first().is_none_or(|anchor| anchor.path.trim().is_empty()) {
+        if self
+            .draft
+            .anchors
+            .first()
+            .is_none_or(|anchor| anchor.path.trim().is_empty())
+        {
             self.note("Choose a folder first", true);
             return Task::none();
         }
@@ -1926,7 +1794,10 @@ impl App {
                     let pair_port = if port.is_empty() {
                         None
                     } else {
-                        Some(port.parse::<u16>().map_err(|_| format!("port {port} is not a number"))?)
+                        Some(
+                            port.parse::<u16>()
+                                .map_err(|_| format!("port {port} is not a number"))?,
+                        )
                     };
                     daemon::pair_host(&host, Some(code), pair_port)?;
                 }
@@ -1968,7 +1839,10 @@ impl App {
                     let pair_port = if port.is_empty() {
                         None
                     } else {
-                        Some(port.parse::<u16>().map_err(|_| format!("port {port} is not a number"))?)
+                        Some(
+                            port.parse::<u16>()
+                                .map_err(|_| format!("port {port} is not a number"))?,
+                        )
                     };
                     daemon::pair_host(&host, Some(code), pair_port)
                 }
@@ -2014,12 +1888,11 @@ impl App {
             _ => return Task::none(),
         }
         self.loading = true;
-        let source = self.source;
         let draft = self.saved.clone();
         let key = self.selected.clone();
         let dir = self.dir.clone();
         Task::perform(
-            async move { fetch(source, draft, anchors, key, dir) },
+            async move { fetch(draft, anchors, key, dir) },
             Message::Listed,
         )
     }
@@ -2061,13 +1934,12 @@ impl App {
             self.shown = preview::Shown::Off;
             self.peek = None;
             self.peek_for = Some(name.clone());
-            let source = self.source;
             let draft = self.saved.clone();
             let key = self.selected.clone();
             let dir = child(&self.dir, &name);
             return Task::perform(
                 async move {
-                    fetch(source, draft, false, key, dir).and_then(|fetched| {
+                    fetch(draft, false, key, dir).and_then(|fetched| {
                         fetched
                             .dir
                             .map(|dir| dir.entries)
@@ -2087,129 +1959,11 @@ impl App {
                 move |result| Message::PreviewReady(gen, result),
             );
         }
-        if self.source == BrowseSource::Client {
-            self.shown = preview::Shown::Note {
-                title: name,
-                detail: "Not on this machine".into(),
-            };
-            return Task::none();
-        }
-        let Some(key) = self.selected.clone() else {
-            return Task::none();
+        self.shown = preview::Shown::Note {
+            title: name,
+            detail: "Not on this machine".into(),
         };
-        let rel = preview::rel(&self.dir, &name);
-        let dest = preview::cache_file(&key, self.head.unwrap_or(0), &rel);
-        if dest.is_file() {
-            self.shown = preview::Shown::Loading;
-            let path = dest.clone();
-            return Task::perform(
-                async move { preview::load(&name, &entry, Some(&path)) },
-                move |result| Message::PreviewReady(gen, result),
-            );
-        }
-        self.shown = preview::Shown::Loading;
-        Task::perform(
-            async move {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                daemon::get_wait(key, rel, dest.clone())?;
-                preview::load(&name, &entry, Some(&dest))
-            },
-            move |result| Message::PreviewReady(gen, result),
-        )
-    }
-
-    fn start_download(&mut self) -> Task<Message> {
-        if self.source == BrowseSource::Client {
-            return Task::none();
-        }
-        self.download_queue.clear();
-        if !self.marks.is_empty() {
-            for (key, rel) in &self.marks {
-                let anchor_path = self
-                    .hub
-                    .iter()
-                    .find(|a| a.key == *key)
-                    .map(|a| a.path.as_str())
-                    .unwrap_or("");
-                let name = rel
-                    .rsplit_once('/')
-                    .map(|(_, file)| file.to_string())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| base_name(anchor_path).to_string());
-                if self.local_at(anchor_path, rel).is_some() {
-                    continue;
-                }
-                let is_dir = rel.is_empty()
-                    || self
-                        .entries
-                        .iter()
-                        .any(|e| preview::rel(&self.dir, &e.name) == *rel && e.dir);
-                self.download_queue
-                    .push((key.clone(), rel.clone(), name, is_dir));
-            }
-        } else {
-            let Some(name) = self.row.clone() else {
-                return Task::none();
-            };
-            if self.local(Some(&name)).is_some() {
-                return Task::none();
-            }
-            let Some(key) = self.selected.clone() else {
-                return Task::none();
-            };
-            let rel = preview::rel(&self.dir, &name);
-            let dir = self
-                .entries
-                .iter()
-                .find(|entry| entry.name == name)
-                .is_some_and(|entry| entry.dir);
-            self.download_queue.push((key, rel, name, dir));
-        }
-        if self.download_queue.is_empty() {
-            return Task::none();
-        }
-        let marked = !self.marks.is_empty();
-        let (name, dir) = {
-            let (_, _, name, dir) = self.download_queue[0].clone();
-            (name, dir)
-        };
-        Task::perform(
-            async move {
-                if marked {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Save marked items into")
-                        .pick_folder()
-                        .await
-                        .map(|handle| handle.path().to_path_buf())
-                } else if dir {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Save folder into")
-                        .pick_folder()
-                        .await
-                        .map(|handle| handle.path().join(&name))
-                } else {
-                    rfd::AsyncFileDialog::new()
-                        .set_file_name(&name)
-                        .save_file()
-                        .await
-                        .map(|handle| handle.path().to_path_buf())
-                }
-            },
-            Message::DownloadChosen,
-        )
-    }
-
-    fn local_at(&self, anchor_path: &str, rel: &str) -> Option<String> {
-        if anchor_path.is_empty() {
-            return None;
-        }
-        let mut path = Path::new(anchor_path).to_path_buf();
-        if !rel.is_empty() {
-            path.push(rel);
-        }
-        path.exists().then(|| path.to_string_lossy().into_owned())
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -2233,36 +1987,10 @@ impl App {
 
     fn status_bar(&self) -> Element<'_, Message> {
         let daemon = browser::daemon_control(self);
-        let left: Element<'_, Message> = if let Some((name, bytes, total)) = &self.transfer {
-            let label = if *total == 0 {
-                format!("Downloading {name}")
-            } else {
-                format!(
-                    "Downloading {name}: {} of {}",
-                    listing::size_text(*bytes),
-                    listing::size_text(*total)
-                )
-            };
-            let bar = if *total == 0 {
-                Element::from(text(label).size(12))
-            } else {
-                row![
-                    text(label).size(12),
-                    container(iced::widget::progress_bar(
-                        0.0..=*total as f32,
-                        *bytes as f32
-                    ))
-                    .width(160),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-            };
-            bar
-        } else if self.list_error.is_some() {
+        let left: Element<'_, Message> = if let Some(error) = &self.list_error {
             row![
                 dot(style::DANGER),
-                text("Hub is down").size(12).color(style::TEXT),
+                text(error).size(12).color(style::TEXT),
                 button(text("Retry").size(12))
                     .padding([2, 8])
                     .style(style::ghost)
@@ -2286,10 +2014,6 @@ impl App {
                             .padding(2)
                             .style(style::icon)
                             .on_press(Message::Dismiss),
-                        button(text("Show").size(12))
-                            .padding([2, 8])
-                            .style(style::ghost)
-                            .on_press_maybe(self.show_in.as_ref().map(|_| Message::ShowIn)),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center)
@@ -2327,20 +2051,11 @@ impl App {
             Page::Browse if self.level == BrowseLevel::Anchor && self.head.is_some() => {
                 let dirs = self.entries.iter().filter(|entry| entry.dir).count();
                 let files = self.entries.len() - dirs;
-                if self.source == BrowseSource::Client {
-                    format!(
-                        "{dirs} {}, {files} {}",
-                        plural(dirs, "folder"),
-                        plural(files, "file")
-                    )
-                } else {
-                    format!(
-                        "head {}  ·  {dirs} {}, {files} {}",
-                        self.head.unwrap_or(0),
-                        plural(dirs, "folder"),
-                        plural(files, "file")
-                    )
-                }
+                format!(
+                    "{dirs} {}, {files} {}",
+                    plural(dirs, "folder"),
+                    plural(files, "file")
+                )
             }
             Page::Settings => config::path().display().to_string(),
             _ => String::new(),
@@ -2385,43 +2100,16 @@ fn open(path: String) -> Task<Message> {
     )
 }
 
-fn fetch(
-    source: BrowseSource,
-    draft: Draft,
-    anchors: bool,
-    key: Option<String>,
-    dir: String,
-) -> Result<Fetched, String> {
-    if source == BrowseSource::Client {
-        let anchors = anchors.then(|| client_roots(&draft));
-        let dir = match key {
-            None => None,
-            Some(key) => {
-                let extra = client_ignore(&draft, &key);
-                Some(client_dir(Path::new(&key), &dir, &extra)?)
-            }
-        };
-        return Ok(Fetched { anchors, dir });
-    }
-    let anchors = if anchors {
-        Some(daemon::anchors()?)
-    } else {
-        None
-    };
+fn fetch(draft: Draft, anchors: bool, key: Option<String>, dir: String) -> Result<Fetched, String> {
+    let anchors = anchors.then(|| client_roots(&draft));
     let dir = match key {
         None => None,
-        Some(key) => Some(daemon::list_dir(&key, &dir)?),
+        Some(key) => {
+            let extra = client_ignore(&draft, &key);
+            Some(client_dir(Path::new(&key), &dir, &extra)?)
+        }
     };
     Ok(Fetched { anchors, dir })
-}
-
-impl BrowseSource {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Client => "client",
-            Self::Hub => "hub",
-        }
-    }
 }
 
 fn same_folder(left: &str, right: &str) -> bool {

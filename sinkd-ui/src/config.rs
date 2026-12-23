@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sinkd_core::{
-    client_config_path, load_client_draft, save_client_draft, AnchorDraft as CoreAnchor, ClientDraft,
+    client_config_path, load_client_draft, save_client_draft, AnchorDraft as CoreAnchor,
+    ClientDraft,
 };
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct Ui {
     vim: Option<bool>,
-    hub: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -49,17 +49,6 @@ pub fn load_vim() -> bool {
 pub fn save_vim(on: bool) {
     let mut ui = read_ui();
     ui.vim = Some(on);
-    write_ui(&ui);
-}
-
-/// Hub browse. First launch stays on the client folders.
-pub fn load_hub() -> bool {
-    read_ui().hub.unwrap_or(false)
-}
-
-pub fn save_hub(on: bool) {
-    let mut ui = read_ui();
-    ui.hub = Some(on);
     write_ui(&ui);
 }
 

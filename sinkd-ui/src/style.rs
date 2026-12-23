@@ -242,38 +242,6 @@ pub fn danger_icon(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// Two-sided switch: the idle half still looks pressable.
-pub fn segment(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let (background, text_color) = if on {
-            (Some(alpha(ACCENT, 0.28).into()), TEXT)
-        } else {
-            match status {
-                button::Status::Hovered | button::Status::Pressed => (Some(HOVER.into()), TEXT),
-                _ => (None, MUTED),
-            }
-        };
-        button::Style {
-            background,
-            text_color,
-            border: border::rounded(RADIUS - 1.0),
-            ..button::Style::default()
-        }
-    }
-}
-
-pub fn segment_bar(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(FIELD.into()),
-        border: Border {
-            color: LINE,
-            width: 1.0,
-            radius: RADIUS.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
 /// Text that looks like a link, for breadcrumbs and table headers.
 pub fn link(current: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {

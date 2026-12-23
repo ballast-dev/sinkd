@@ -1,4 +1,4 @@
-//! Three-column hub browser. Every pane uses the same row, header, and scrollbar.
+//! Three-column local browser. Every pane uses the same row, header, and scrollbar.
 
 use iced::alignment::Horizontal;
 use iced::widget::{button, column, container, mouse_area, row, rule, text, tooltip, Space};
@@ -6,12 +6,12 @@ use iced::{Alignment, Element, Length, Point};
 
 use crate::icon::{brand, icon, Icon};
 use crate::listing::{
-    base_name, collapse_trail, crumbs, parent, size_text, stamp, CrumbTrail, HubAnchor, HubEntry,
-    SortKey,
+    base_name, collapse_trail, crumb_head, local_crumbs, parent, size_text, stamp, CrumbTrail,
+    HubAnchor, HubEntry, SortKey,
 };
 use crate::pane::{self, RowSpec};
 use crate::preview;
-use crate::{dot, style, App, BrowseLevel, BrowseSource, Message, Page};
+use crate::{dot, style, App, BrowseLevel, Message, Page};
 
 const PARENT: u16 = 1;
 const CURRENT: u16 = 3;
@@ -20,12 +20,7 @@ const RIGHT: u16 = 2;
 pub fn page(app: &App) -> Element<'_, Message> {
     let body = if let Some(error) = &app.list_error {
         if app.hub.is_empty() {
-            let note = if app.source == BrowseSource::Client {
-                error.as_str()
-            } else {
-                "Can't reach the hub"
-            };
-            pane::note_action(note, "Retry", Message::Refresh)
+            pane::note_action(error, "Retry", Message::Refresh)
         } else {
             let _ = error;
             columns(app)
@@ -33,12 +28,11 @@ pub fn page(app: &App) -> Element<'_, Message> {
     } else if app.loading && app.hub.is_empty() {
         pane::note("Loading...")
     } else if app.hub.is_empty() {
-        let note = if app.source == BrowseSource::Client {
-            "No folders yet"
-        } else {
-            "No anchors on the hub yet"
-        };
-        pane::note_action(note, "Open settings", Message::Show(Page::Settings))
+        pane::note_action(
+            "No folders yet",
+            "Open settings",
+            Message::Show(Page::Settings),
+        )
     } else {
         columns(app)
     };
@@ -65,14 +59,13 @@ fn columns(app: &App) -> Element<'_, Message> {
 }
 
 fn parent_pane(app: &App) -> Element<'_, Message> {
-    let root = app.source.label();
     let title = if app.level == BrowseLevel::Hub || app.dir.is_empty() {
-        root.to_string()
+        "anchors".to_string()
     } else {
         parent(&app.dir)
             .map(base_name)
             .filter(|name| !name.is_empty())
-            .unwrap_or(root)
+            .unwrap_or("anchors")
             .to_string()
     };
     let up = up_from_parent(app);
@@ -273,14 +266,10 @@ fn anchor_row(
         share: anchor.share,
         size: show_meta.then(String::new),
         modified: show_meta.then(|| {
-            if app.source == BrowseSource::Client {
-                if std::path::Path::new(&anchor.path).is_dir() {
-                    String::new()
-                } else {
-                    "missing".into()
-                }
+            if std::path::Path::new(&anchor.path).is_dir() {
+                String::new()
             } else {
-                format!("head {}", anchor.head)
+                "missing".into()
             }
         }),
         selected,
@@ -374,13 +363,6 @@ fn right_pane(app: &App) -> Element<'_, Message> {
         Message::Show(Page::Preview)
     };
     let mut actions = row![].spacing(4).align_y(Alignment::Center);
-    if app.source == BrowseSource::Hub && app.local(Some(&entry.name)).is_none() {
-        actions = actions.push(tip(
-            pane::icon_button(Icon::Download, Some(Message::Download)),
-            "Download (Ctrl+D)",
-            tooltip::Position::Bottom,
-        ));
-    }
     actions = actions.push(tip(
         pane::icon_button(Icon::FolderOpen, Some(expand)),
         if entry.dir {
@@ -463,32 +445,6 @@ fn peek_list(app: &App, ready: bool) -> Element<'_, Message> {
     }
 }
 
-fn source_toggle(app: &App) -> Element<'_, Message> {
-    let side = |label: &'static str, source: BrowseSource| {
-        let on = app.source == source;
-        let mut label = text(label).size(12);
-        if on {
-            label = label.font(style::BOLD);
-        }
-        button(label)
-            .padding([4, 8])
-            .style(style::segment(on))
-            .on_press(Message::Source(source))
-    };
-    container(
-        row![
-            side("hub", BrowseSource::Hub),
-            text("|").size(12).color(style::FAINT),
-            side("client", BrowseSource::Client),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center),
-    )
-    .padding(2)
-    .style(style::segment_bar)
-    .into()
-}
-
 fn toolbar(app: &App) -> Element<'_, Message> {
     let brand = brand(18.0);
     let up = tip(
@@ -503,46 +459,8 @@ fn toolbar(app: &App) -> Element<'_, Message> {
         "Up one folder (Backspace)",
         tooltip::Position::Bottom,
     );
-    let mut right = row![].spacing(6).align_y(Alignment::Center);
-    if app.loading {
-        right = right.push(text("Loading...").size(12).color(style::MUTED));
-    }
-    right = right.push(tip(
-        pane::icon_button(Icon::Refresh, (!app.loading).then_some(Message::Refresh)),
-        "Refresh (F5)",
-        tooltip::Position::Bottom,
-    ));
-    if app.level == BrowseLevel::Anchor {
-        if app.source == BrowseSource::Hub
-            && app
-                .row
-                .as_ref()
-                .is_some_and(|name| app.local(Some(name)).is_none())
-        {
-            right = right.push(tip(
-                pane::label_button(Icon::Download, "Download", Some(Message::Download)),
-                "Save a copy from the hub (Ctrl+D)",
-                tooltip::Position::Bottom,
-            ));
-        }
-        right = right.push(tip(
-            pane::label_button(Icon::FolderOpen, "Open", Some(Message::OpenHere)),
-            "Open the local copy",
-            tooltip::Position::Bottom,
-        ));
-    }
-    right = right.push(tip(
-        pane::label_button(
-            Icon::Trash,
-            "Delete",
-            app.can_delete().then_some(Message::AskDelete),
-        ),
-        "Move to the trash",
-        tooltip::Position::Bottom,
-    ));
-    right = right.push(container(rule::vertical(1).style(style::divider)).height(pane::TOOL));
     let on_settings = app.page == Page::Settings;
-    right = right.push(tip(
+    let right = row![tip(
         button(icon(
             Icon::Settings,
             16.0,
@@ -563,12 +481,11 @@ fn toolbar(app: &App) -> Element<'_, Message> {
         })),
         "Settings (Ctrl+,)",
         tooltip::Position::Bottom,
-    ));
+    )];
     container(
         row![
             brand,
             up,
-            source_toggle(app),
             container(breadcrumb_row(app))
                 .width(Length::Fill)
                 .clip(true),
@@ -602,12 +519,17 @@ pub fn settings_bar() -> Element<'static, Message> {
 }
 
 fn breadcrumb_row(app: &App) -> Element<'_, Message> {
-    let mut trail = Vec::new();
-    if app.level == BrowseLevel::Anchor && !app.selected_path.is_empty() {
-        trail.push((base_name(&app.selected_path).to_string(), String::new()));
-        trail.extend(crumbs("", &app.dir).into_iter().skip(1));
-    }
-    let collapsed = collapse_trail(trail);
+    let trail = if app.level == BrowseLevel::Anchor && !app.selected_path.is_empty() {
+        local_crumbs(&app.selected_path, &app.dir)
+    } else {
+        vec![("anchors".into(), "*".into())]
+    };
+    let head = if app.level == BrowseLevel::Anchor && !app.selected_path.is_empty() {
+        crumb_head(&app.selected_path)
+    } else {
+        1
+    };
+    let collapsed = collapse_trail(trail, head);
     let mut path = row![].spacing(6).align_y(Alignment::Center);
     let mut index = 0usize;
     match collapsed {
@@ -644,6 +566,14 @@ fn breadcrumb_row(app: &App) -> Element<'_, Message> {
     path.into()
 }
 
+fn crumb_press(dir: &str) -> Message {
+    if dir == "*" {
+        Message::Hub
+    } else {
+        Message::Jump(dir.to_string())
+    }
+}
+
 fn append_crumb(
     path: row::Row<'_, Message>,
     label: String,
@@ -651,23 +581,22 @@ fn append_crumb(
     here: bool,
     index: usize,
 ) -> row::Row<'_, Message> {
-    let path = path.push(text("/").size(14).color(style::FAINT));
+    let path = if index > 0 {
+        path.push(text("/").size(14).color(style::FAINT))
+    } else {
+        path
+    };
     let label_ui = text(label).size(14).wrapping(text::Wrapping::None);
     let label_ui = if here {
         label_ui.font(style::BOLD)
     } else {
         label_ui
     };
-    let msg = if index == 0 {
-        Message::Jump(String::new())
-    } else {
-        Message::Jump(dir)
-    };
     path.push(
         button(label_ui)
             .padding([4, 6])
             .style(style::link(here))
-            .on_press_maybe((!here).then_some(msg)),
+            .on_press_maybe((!here).then_some(crumb_press(&dir))),
     )
 }
 
@@ -694,14 +623,13 @@ fn crumb_card(app: &App) -> Element<'_, Message> {
                 .padding([6, 10])
                 .width(Length::Fill)
                 .style(style::link(false))
-                .on_press(Message::Jump(dir.clone())),
+                .on_press(crumb_press(dir)),
         );
     }
     positioned(Point::new(52.0, 46.0), 220.0, col.into())
 }
 
 fn context_card<'a>(app: &'a App, name: &str, at: Point) -> Element<'a, Message> {
-    let local = app.local(Some(name)).is_some();
     let open = if app
         .entries
         .iter()
@@ -719,13 +647,6 @@ fn context_card<'a>(app: &'a App, name: &str, at: Point) -> Element<'a, Message>
     };
     let mut col = column![].spacing(2).padding(4);
     col = col.push(pane::menu_item(Icon::FolderOpen, "Open", "Enter", open));
-    col = col.push(pane::menu_item(
-        Icon::Download,
-        "Download",
-        "Ctrl+D",
-        (app.source == BrowseSource::Hub && !local)
-            .then(|| Message::DownloadNamed(name.to_string())),
-    ));
     col = col.push(pane::menu_item(
         Icon::Copy,
         "Copy path",
