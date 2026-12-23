@@ -89,6 +89,46 @@ wait_has server a.txt /data hello
 echo "fan-out"
 wait_has bob a.txt /home/tony/sync hello
 
+echo "admin browse"
+curl -sf http://127.0.0.1:17450/ | grep -q sinkd
+curl -sf http://127.0.0.1:17450/api/session | grep -q '"authed":false'
+if curl -sf -o /dev/null http://127.0.0.1:17450/api/dashboard; then
+    echo "admin dashboard was open without a session" >&2
+    exit 1
+fi
+curl -sf -c /tmp/sinkd-admin.cookie -H 'content-type: application/json' \
+    -d '{"password":"password1"}' http://127.0.0.1:17450/api/login >/dev/null
+curl -sf -b /tmp/sinkd-admin.cookie -X POST http://127.0.0.1:17450/api/pair | grep -q '"code":'
+key=$(curl -sf -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard \
+    | python3 -c 'import json,sys; a=next(a for a in json.load(sys.stdin)["anchors"] if a["path"].endswith("/sync")); assert a["syncing"]; print(a["key"])')
+[[ -n "$key" ]]
+compose exec -T alice sh -c 'mkdir -p /home/tony/sync/pics && echo pic > /home/tony/sync/pics/note.txt'
+wait_has server note.txt /data pic
+curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files?path=$key" | grep -q a.txt
+curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files?path=$key" | grep -q pics
+curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files?path=$key/pics" | grep -q note.txt
+curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files/raw?path=$key/a.txt" | grep -q hello
+compose exec -T alice sh -c 'echo png-preview > /home/tony/sync/shot.png'
+wait_has server shot.png /data png-preview
+curl -sf -D /tmp/sinkd-preview.hdr -o /tmp/sinkd-preview.png -b /tmp/sinkd-admin.cookie \
+    "http://127.0.0.1:17450/api/files/raw?path=$key/shot.png&inline=true"
+grep -qi 'content-type: image/png' /tmp/sinkd-preview.hdr
+if curl -sf -b /tmp/sinkd-admin.cookie \
+    "http://127.0.0.1:17450/api/files/raw?path=$key/a.txt&inline=true" >/dev/null; then
+    echo "inline preview accepted a text file" >&2
+    exit 1
+fi
+code=$(curl -s -o /tmp/sinkd-del.json -w '%{http_code}' -b /tmp/sinkd-admin.cookie \
+    -X DELETE "http://127.0.0.1:17450/api/anchors?key=$key")
+[[ "$code" == 400 ]]
+grep -q 'still syncing' /tmp/sinkd-del.json
+curl -sf -b /tmp/sinkd-admin.cookie -X POST http://127.0.0.1:17450/api/logout >/dev/null
+if curl -sf -o /dev/null -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard; then
+    echo "admin dashboard stayed open after logout" >&2
+    exit 1
+fi
+rm -f /tmp/sinkd-admin.cookie /tmp/sinkd-preview.hdr /tmp/sinkd-preview.png /tmp/sinkd-del.json
+
 echo "edit and delete"
 compose exec -T bob sh -c 'echo edited > /home/tony/sync/a.txt'
 wait_has server a.txt /data edited
@@ -138,6 +178,10 @@ compose restart server
 wait_log server "zenoh tls" "$stamp"
 after=$(compose exec -T server cat /data/.sinkd/anchors.toml)
 [[ "$before" == "$after" ]]
+curl -sf -c /tmp/sinkd-admin.cookie -H 'content-type: application/json' \
+    -d '{"password":"password1"}' http://127.0.0.1:17450/api/login >/dev/null
+curl -sf -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard >/dev/null
+rm -f /tmp/sinkd-admin.cookie
 compose exec -T alice sh -c 'echo after2 > /home/tony/sync/restart.txt'
 wait_has server restart.txt /data after2
 

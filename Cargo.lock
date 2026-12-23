@@ -5616,6 +5616,7 @@ dependencies = [
 name = "scenario"
 version = "0.6.0"
 dependencies = [
+ "serde_json",
  "sinkd",
  "tempfile",
  "tokio",

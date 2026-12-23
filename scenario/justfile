@@ -5,9 +5,10 @@ default: local docker
 
 # Unit tests and the two-node process tests.
 local:
+    cargo build -p sinkd -p sinkd-srv --manifest-path {{source_directory()}}/../Cargo.toml --target {{host}}
     cargo test --manifest-path {{source_directory()}}/../Cargo.toml --workspace --exclude sinkd-ui --target {{host}}
 
-# Alpine containers: pair, push, fan-out, delete, conflict, late joiner, restart, share, ignore, ssh.
+# Alpine containers: pair, push, fan-out, admin browse, delete, conflict, late joiner, restart, share, ignore, ssh.
 docker:
     just -f {{source_directory()}}/../justfile docker build
     bash {{source_directory()}}/docker/run.sh
