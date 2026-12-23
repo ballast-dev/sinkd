@@ -1,6 +1,6 @@
 [package]
 name = "sinkd-ui"
-version = "0.6.0"
+version = "0.7.0"
 description = "Desktop controller for the sinkd client"
 edition.workspace = true
 license.workspace = true

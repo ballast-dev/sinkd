@@ -43,18 +43,18 @@ so reflect.pc is on the default search path."
         .find(|path| path.exists())
         .unwrap_or_else(|| panic!("libreflect.a was not in {:?}", reflect.link_paths));
     link_static_archive(&src);
-    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    assert!(
-        os != "linux" || env == "musl",
-        "sinkd links the musl libreflect archive; build for x86_64-unknown-linux-musl",
-    );
+    // CLI builds stay musl via .cargo/config.toml. The Linux desktop UI is gnu
+    // and still links this musl archive.
 }
 
 fn link_static_archive(src: &std::path::Path) {
     println!("cargo:rerun-if-changed={}", src.display());
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    std::fs::copy(src, out.join("libreflect.a")).expect("copy libreflect.a");
+    let dest = out.join("libreflect.a");
+    // Homebrew's archive is read-only, and copy keeps that mode. A rebuild
+    // cannot overwrite the previous copy unless it is removed first.
+    let _ = std::fs::remove_file(&dest);
+    std::fs::copy(src, dest).expect("copy libreflect.a");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=reflect");
 }
