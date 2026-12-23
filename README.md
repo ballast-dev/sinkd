@@ -5,13 +5,8 @@ Keep folders in step across your own computers.
 Needs libreflect (`reflect.pc`).
 
 ```
-cargo build --release
-just test-local
-just test
+just build
+just scenario
 ```
 
-The desktop window is crate `sinkd-ui`. Build it for the host target; Linux headless bins stay musl.
-
-```
-cargo build -p sinkd-ui --target aarch64-apple-darwin
-```
+`just build` builds the workspace for the host target. `just docker build` builds static musl `sinkd` / `sinkd-srv` in Docker. `just scenario` runs the host tests, then the Alpine compose suite.

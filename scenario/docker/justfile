@@ -1,0 +1,8 @@
+_:
+    @just --list
+
+# Musl bins from Docker, then the Alpine scenario image.
+build:
+    rm -rf {{source_directory()}}/bin
+    DOCKER_BUILDKIT=1 docker build -f {{source_directory()}}/Dockerfile.build --output {{source_directory()}}/bin {{source_directory()}}/../..
+    docker build -t sinkd-scenario {{source_directory()}}
