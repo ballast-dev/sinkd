@@ -1,0 +1,4 @@
+# iced 0.14 still pulls block 0.1.6 on macOS. Hide that future-incompat notice
+# until the GUI stack moves off the old metal/block crates.
+[future-incompat-report]
+frequency = "never"

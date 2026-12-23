@@ -12,6 +12,7 @@ version:
     @bump update sinkd-proto/Cargo.toml
     @bump update sinkd-reflect/Cargo.toml
     @bump update sinkd-reflect-sys/Cargo.toml
+    @bump update sinkd-ui/Cargo.toml
 
 bump PART:
     #!/usr/bin/env bash
@@ -22,10 +23,10 @@ bump PART:
     just version
 
 lint:
-    cargo clippy --all-targets --all-features --workspace -- -D warnings
+    cargo clippy --all-targets --all-features --workspace --exclude sinkd-ui -- -D warnings
 
 test-local:
-    cargo test --workspace
+    cargo test --workspace --exclude sinkd-ui
 
 test-scenario:
     cargo test -p scenario

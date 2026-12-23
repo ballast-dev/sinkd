@@ -8,7 +8,8 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use sinkd_core::Rules;
 use sinkd_reflect_sys as sys;
@@ -322,6 +323,53 @@ pub fn sync_paths(
     Job::open_paths(options, sources, dest, rules)?.run()
 }
 
+/// Cooperative cancel for one `sync_socket` job. Safe to call from another thread.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    flag: Arc<AtomicBool>,
+    job: Arc<AtomicUsize>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Cancel {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let _guard = self.lock.lock().ok();
+        let ptr = self.job.load(Ordering::SeqCst);
+        if ptr != 0 {
+            unsafe {
+                let _ = sys::reflect_job_cancel(ptr as *mut sys::reflect_job);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn attach(&self, job: &mut Job) {
+        let _guard = self.lock.lock().ok();
+        self.job
+            .store(std::ptr::from_mut(&mut job.raw) as usize, Ordering::SeqCst);
+        if self.flag.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = sys::reflect_job_cancel(&raw mut job.raw);
+            }
+        }
+    }
+
+    fn detach(&self) {
+        let _guard = self.lock.lock().ok();
+        self.job.store(0, Ordering::SeqCst);
+    }
+}
+
 pub fn sync_socket(
     socket: &std::net::TcpStream,
     side: Side,
@@ -329,6 +377,18 @@ pub fn sync_socket(
     options: Opts,
     rules: Rules,
     progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+) -> Result<Stats, String> {
+    sync_socket_with(socket, side, dir, options, rules, progress, None)
+}
+
+pub fn sync_socket_with(
+    socket: &std::net::TcpStream,
+    side: Side,
+    dir: &Path,
+    options: Opts,
+    rules: Rules,
+    progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    cancel: Option<&Cancel>,
 ) -> Result<Stats, String> {
     let in_fd = socket.as_raw_fd();
     let out_fd = unsafe { libc::dup(in_fd) };
@@ -340,7 +400,14 @@ pub fn sync_socket(
         if let Some(progress) = progress {
             job.on_progress(progress)?;
         }
-        job.run()
+        if let Some(cancel) = cancel {
+            cancel.attach(&mut job);
+        }
+        let ran = job.run();
+        if let Some(cancel) = cancel {
+            cancel.detach();
+        }
+        ran
     })();
     unsafe { libc::close(out_fd) };
     result

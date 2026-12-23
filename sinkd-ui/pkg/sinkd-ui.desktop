@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=sinkd
+GenericName=File sync
+Comment=Browse and sync files with the sinkd hub
+Exec=sinkd-ui
+Icon=sinkd-ui
+Terminal=false
+Categories=Utility;FileTransfer;
+StartupNotify=true

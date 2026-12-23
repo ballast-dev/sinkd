@@ -1,8 +1,8 @@
 //! Watches anchors, asks the server for a token, and runs libreflect on a TCP socket.
 
+pub mod hub;
 mod status;
 
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,8 +17,7 @@ use sinkd_core::{
     socket_path, user_name, write_basis, Role, Watch,
 };
 use sinkd_proto::{
-    decode, encode, events_selector, rpc_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
-    Request, VERSION,
+    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, VERSION,
 };
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,7 +25,10 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+pub use hub::{HubClient, Listing};
 pub use sinkd_core::{load_client, ClientOverrides};
+pub use sinkd_proto::{AnchorInfo, EntryInfo};
+pub use sinkd_reflect::Cancel;
 
 /// `sinkd://host:7449?code=123456` or a plain host. An explicit `code` wins over the query.
 pub fn parse_pair_target(
@@ -608,7 +610,11 @@ fn anchor_io_err(path: &Path, err: std::io::Error, config: &Path) -> String {
     )
 }
 
-async fn rpc_call(session: &zenoh::Session, key: &str, request: &Request) -> Result<Reply, String> {
+pub(crate) async fn rpc_call(
+    session: &zenoh::Session,
+    key: &str,
+    request: &Request,
+) -> Result<Reply, String> {
     let replies = session
         .get(key)
         .payload(encode(request)?)
@@ -655,141 +661,29 @@ pub fn reload_running(runtime: &Path) -> Result<(), String> {
     sinkd_core::notify(&socket_path(runtime, "sinkd.sock"), "reload")
 }
 
-/// One hub query. No anchor key lists anchors. A key lists that directory (`dir` empty is the root).
-///
-/// shortcut: fields are split on tabs, so a path or name that contains a tab will not round-trip.
-pub async fn list(
-    config: Option<&Path>,
-    state: &Path,
-    server_override: Option<String>,
-    anchor_key: Option<String>,
-    dir: Option<String>,
-) -> Result<String, String> {
-    if anchor_key.is_none() && dir.is_some() {
-        return Err("dir requires an anchor key".into());
-    }
-    let (server, port) = list_endpoint(config, state, server_override)?;
-    let bundle = load_client_bundle(state)?;
-    let session = open_session(
-        &bundle.ca_pem,
-        &bundle.cert_pem,
-        &bundle.key_pem,
-        Role::Client {
-            host: &server,
-            port,
-        },
-    )
-    .await?;
-    let request = Request {
-        version: VERSION,
-        client_id: bundle.id,
-        secret: bundle.secret,
-        body: match &anchor_key {
-            None => Body::Anchors,
-            Some(key) => Body::List {
-                anchor_key: key.clone(),
-                dir: dir.unwrap_or_default(),
-            },
-        },
-    };
-    let reply = rpc_call(&session, &rpc_key(&bundle.server_id), &request).await?;
-    let _ = session.close().await;
-    match (anchor_key.is_some(), reply) {
-        (false, Reply::Anchors(anchors)) => Ok(format_anchors(&anchors)),
-        (true, Reply::Listing { head, entries }) => Ok(format_listing(head, &entries)),
-        (_, Reply::Failed { message }) => Err(message),
-        _ => Err("unexpected reply".into()),
+pub fn pause_running(runtime: &Path) -> Result<(), String> {
+    sinkd_core::notify(&socket_path(runtime, "sinkd.sock"), "pause")
+}
+
+pub fn resume_running(runtime: &Path) -> Result<(), String> {
+    sinkd_core::notify(&socket_path(runtime, "sinkd.sock"), "resume")
+}
+
+pub fn status_running(runtime: &Path) -> Result<String, String> {
+    let line = sinkd_core::request(&socket_path(runtime, "sinkd.sock"), "status")?;
+    let line = line.trim();
+    if line.starts_with('{') {
+        Ok(line.to_string())
+    } else if line.is_empty() {
+        Err("status: empty reply".into())
+    } else {
+        Err(line.to_string())
     }
 }
 
-/// Copy one file or directory from an anchor into `out`. A directory's contents become `out`.
-///
-/// `progress` may run on a libreflect thread. It is given bytes transferred and the total.
-pub async fn get(
-    config: Option<&Path>,
-    state: &Path,
-    server_override: Option<String>,
-    anchor_key: String,
-    path: String,
-    out: &Path,
-    progress: impl Fn(u64, u64) + Send + Sync + 'static,
-) -> Result<sinkd_reflect::Stats, String> {
-    if out.exists() {
-        return Err(format!("{} already exists", out.display()));
-    }
-    let (server, port) = list_endpoint(config, state, server_override)?;
-    let bundle = load_client_bundle(state)?;
-    let session = open_session(
-        &bundle.ca_pem,
-        &bundle.cert_pem,
-        &bundle.key_pem,
-        Role::Client {
-            host: &server,
-            port,
-        },
-    )
-    .await?;
-    let request = Request {
-        version: VERSION,
-        client_id: bundle.id,
-        secret: bundle.secret,
-        body: Body::Get { anchor_key, path },
-    };
-    let reply = rpc_call(&session, &rpc_key(&bundle.server_id), &request).await?;
-    let _ = session.close().await;
-    let (data_port, token, dir) = match reply {
-        Reply::Granted {
-            data_port,
-            token,
-            dir,
-            client_sends,
-            ..
-        } => {
-            if client_sends {
-                return Err("hub asked the client to send".into());
-            }
-            (data_port, token, dir)
-        }
-        Reply::Failed { message } => return Err(message),
-        _ => return Err("unexpected reply".into()),
-    };
-    let staging = staging_for(out)?;
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    }
-    std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    let out = out.to_path_buf();
-    let host = server;
-    let result = tokio::task::spawn_blocking(move || {
-        let copied = (|| {
-            let sock = std::net::TcpStream::connect((host.as_str(), data_port))
-                .map_err(|e| e.to_string())?;
-            let _ = sock.set_nodelay(true);
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
-            let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
-            std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
-            let stats = sync_socket(
-                &sock,
-                Side::Receive,
-                &staging,
-                Opts::default(),
-                sinkd_core::Rules::default(),
-                Some(Box::new(progress)),
-            )?;
-            place_download(&staging, &out, dir)?;
-            Ok(stats)
-        })();
-        if copied.is_err() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        copied
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    result
-}
+pub use hub::{anchors, get, list};
 
-fn staging_for(out: &Path) -> Result<PathBuf, String> {
+pub(crate) fn staging_for(out: &Path) -> Result<PathBuf, String> {
     let name = out
         .file_name()
         .ok_or_else(|| format!("{} has no name", out.display()))?;
@@ -827,7 +721,7 @@ pub fn place_download(staging: &Path, out: &Path, dir: bool) -> Result<(), Strin
     Ok(())
 }
 
-fn list_endpoint(
+pub(crate) fn list_endpoint(
     config: Option<&Path>,
     state: &Path,
     server_override: Option<String>,
@@ -853,69 +747,6 @@ fn list_endpoint(
                 .to_string()
         })?;
     Ok((server, file.zenoh_port.unwrap_or(7447)))
-}
-
-fn format_anchors(anchors: &[AnchorInfo]) -> String {
-    let mut out = String::new();
-    for anchor in anchors {
-        let share = u8::from(anchor.share);
-        let _ = writeln!(
-            out,
-            "{}\t{}\t{}\t{share}\t{}",
-            anchor.key, anchor.path, anchor.user, anchor.head
-        );
-    }
-    out
-}
-
-fn format_listing(head: u64, entries: &[EntryInfo]) -> String {
-    let mut out = format!("head\t{head}\n");
-    for entry in entries {
-        let kind = if entry.dir { "dir" } else { "file" };
-        let _ = writeln!(
-            out,
-            "{kind}\t{}\t{}\t{}",
-            entry.name, entry.size, entry.mtime
-        );
-    }
-    out
-}
-
-#[cfg(test)]
-mod list_format {
-    use sinkd_proto::{AnchorInfo, EntryInfo};
-
-    use super::{format_anchors, format_listing};
-
-    #[test]
-    fn anchors_and_a_directory_are_tab_lines() {
-        let anchors = format_anchors(&[AnchorInfo {
-            key: "tony/abc".into(),
-            path: "/data/notes".into(),
-            user: "tony".into(),
-            share: false,
-            head: 3,
-        }]);
-        assert_eq!(anchors, "tony/abc\t/data/notes\ttony\t0\t3\n");
-        let listing = format_listing(
-            9,
-            &[
-                EntryInfo {
-                    name: "photos".into(),
-                    dir: true,
-                    size: 0,
-                    mtime: 10,
-                },
-                EntryInfo {
-                    name: "a.txt".into(),
-                    dir: false,
-                    size: 4,
-                    mtime: 11,
-                },
-            ],
-        );
-        assert_eq!(listing, "head\t9\ndir\tphotos\t0\t10\nfile\ta.txt\t4\t11\n");
-    }
 }
 
 #[cfg(test)]

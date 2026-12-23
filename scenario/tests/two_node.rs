@@ -351,31 +351,31 @@ fn get_copies_a_file_and_a_folder() {
     write(&anchor.join("pics/a.txt"), "pic\n");
     hub.wait("push", &[&cli], || hub.has("hello.txt") && hub.has("a.txt"));
     cli.stop();
-    let ls = Command::new(&cli.cli)
-        .args(&cli.args)
-        .arg("ls")
-        .output()
-        .unwrap();
-    assert!(ls.status.success(), "{}", String::from_utf8_lossy(&ls.stderr));
-    let key = String::from_utf8_lossy(&ls.stdout)
-        .lines()
-        .next()
-        .unwrap()
-        .split('\t')
-        .next()
-        .unwrap()
-        .to_string();
+    let config = PathBuf::from(flag(&cli.args, "--config"));
+    let state = PathBuf::from(flag(&cli.args, "--state-dir"));
     let file = hub.root.path().join("saved.txt");
     let pics = hub.root.path().join("saved-pics");
-    for (path, out) in [("hello.txt", &file), ("pics", &pics)] {
-        let status = Command::new(&cli.cli)
-            .args(&cli.args)
-            .args(["get", &key, path, "--out"])
-            .arg(out)
-            .status()
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let client = sinkd_client::HubClient::open(Some(&config), &state, Some("127.0.0.1".into()))
+            .await
             .unwrap();
-        assert!(status.success(), "get {path} failed\n{}", hub.logs(&[&cli]));
-    }
+        let anchors = client.anchors().await.unwrap();
+        let key = anchors[0].key.clone();
+        for (path, out) in [("hello.txt", &file), ("pics", &pics)] {
+            client
+                .get(key.clone(), path.into(), out, |_, _| {}, None)
+                .await
+                .unwrap_or_else(|e| panic!("get {path} failed: {e}\n{}", hub.logs(&[&cli])));
+        }
+        let _ = client.close().await;
+    });
     assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
     assert_eq!(fs::read_to_string(pics.join("a.txt")).unwrap(), "pic\n");
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> &'a str {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map_or_else(|| panic!("missing {name}"), |pair| pair[1].as_str())
 }

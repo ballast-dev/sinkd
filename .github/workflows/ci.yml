@@ -62,13 +62,13 @@ jobs:
       # .cargo/config.toml defaults to x86_64 musl, so every cargo command passes --target.
       # Build the bins first so the scenario test does not spawn a nested cargo.
       - name: clippy
-        run: cargo clippy --all-targets --workspace --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --all-targets --workspace --exclude sinkd-ui --target ${{ matrix.target }} -- -D warnings
 
       - name: build bins for scenario
         run: cargo build -p sinkd -p sinkd-srv --target ${{ matrix.target }}
 
       - name: test
-        run: cargo test --workspace --target ${{ matrix.target }}
+        run: cargo test --workspace --exclude sinkd-ui --target ${{ matrix.target }}
 
       - name: build
         run: cargo build -p sinkd -p sinkd-srv --release --locked --target ${{ matrix.target }}
@@ -95,6 +95,43 @@ jobs:
           name: ${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+  ui:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Linux GUI libs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcursor-dev libvulkan-dev
+      - name: macOS libclang
+        if: runner.os == 'macOS'
+        run: echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+      - name: libreflect
+        run: curl -fsSL https://reflect.ballast.dev/install.sh | sh
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - name: clippy ui
+        run: cargo clippy -p sinkd-ui --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: test ui
+        run: cargo test -p sinkd-ui --target ${{ matrix.target }}
+      - name: build ui
+        run: cargo build -p sinkd-ui --release --locked --target ${{ matrix.target }}
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -152,12 +189,20 @@ jobs:
 
       - name: stage binaries from this build
         if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p pkg/docker/out
-          tar -xzf dist/sinkd-linux-x86_64.tar.gz -C pkg/docker/out sinkd-srv
+          ver=${TAG#v}
+          x64="dist/sinkd-${ver}-linux-x86_64.tar.gz"
+          arm="dist/sinkd-${ver}-linux-arm64.tar.gz"
+          # Releases before the versioned name still ship sinkd-<os>-<arch>.tar.gz.
+          [[ -f "$x64" ]] || x64=dist/sinkd-linux-x86_64.tar.gz
+          [[ -f "$arm" ]] || arm=dist/sinkd-linux-arm64.tar.gz
+          tar -xzf "$x64" -C pkg/docker/out sinkd-srv
           mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.amd64
-          tar -xzf dist/sinkd-linux-arm64.tar.gz -C pkg/docker/out sinkd-srv
+          tar -xzf "$arm" -C pkg/docker/out sinkd-srv
           mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.arm64
           chmod 755 pkg/docker/out/sinkd-srv.*
 
@@ -168,9 +213,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pkg/docker/out
+          ver=${TAG#v}
           base="https://github.com/ballast-dev/sinkd/releases/download/${TAG}"
-          curl -fsSL -o /tmp/x64.tgz "${base}/sinkd-linux-x86_64.tar.gz"
-          curl -fsSL -o /tmp/arm.tgz "${base}/sinkd-linux-arm64.tar.gz"
+          curl -fsSL -o /tmp/x64.tgz "${base}/sinkd-${ver}-linux-x86_64.tar.gz" \
+            || curl -fsSL -o /tmp/x64.tgz "${base}/sinkd-linux-x86_64.tar.gz"
+          curl -fsSL -o /tmp/arm.tgz "${base}/sinkd-${ver}-linux-arm64.tar.gz" \
+            || curl -fsSL -o /tmp/arm.tgz "${base}/sinkd-linux-arm64.tar.gz"
           tar -xzf /tmp/x64.tgz -C pkg/docker/out sinkd-srv
           mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.amd64
           tar -xzf /tmp/arm.tgz -C pkg/docker/out sinkd-srv
