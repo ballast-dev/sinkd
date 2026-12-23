@@ -231,24 +231,6 @@ pub fn icon_button<'a>(glyph: Icon, message: Option<Message>) -> Element<'a, Mes
         .into()
 }
 
-pub fn label_button<'a>(
-    glyph: Icon,
-    label: &'a str,
-    message: Option<Message>,
-) -> Element<'a, Message> {
-    button(
-        row![icon(glyph, 14.0, style::TEXT), text(label).size(TEXT)]
-            .spacing(8)
-            .height(Length::Fill)
-            .align_y(Alignment::Center),
-    )
-    .height(TOOL)
-    .padding([0, 12])
-    .style(style::ghost)
-    .on_press_maybe(message)
-    .into()
-}
-
 /// `hub / Settings` style trail. `None` marks the current crumb.
 pub fn simple_crumbs<'a>(items: Vec<(String, Option<Message>)>) -> Element<'a, Message> {
     let last = items.len().saturating_sub(1);

@@ -67,6 +67,17 @@ th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line
 th { color: var(--muted); font-weight: 500; }
 a { color: var(--accent); text-decoration: none; }
 
+.tree { font-size: 14px; }
+.branch { margin: 2px 0; }
+.twist {
+  background: transparent;
+  border: 0;
+  padding: 3px 0;
+  text-align: left;
+}
+.kids { margin-left: 16px; }
+.leaf { padding: 3px 0 3px 18px; }
+
 .qr { background: white; padding: 8px; border-radius: 8px; display: inline-block; }
 .qr svg { display: block; }
 .error { color: var(--danger); }

@@ -1,6 +1,6 @@
-//! The file preview panel. Local files are read directly. Hub-only files are fetched into the cache.
+//! The file preview panel. Local files are read directly.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use iced::widget::{
     center, column, container, image, markdown, row, scrollable, svg, text, text_editor, Space,
@@ -64,47 +64,6 @@ impl Shown {
             Loaded::Note { title, detail } => Shown::Note { title, detail },
         }
     }
-}
-
-pub fn cache_file(anchor: &str, head: u64, rel: &str) -> PathBuf {
-    let mut path = cache_root().join(safe(anchor)).join(head.to_string());
-    for part in rel.split('/').filter(|part| !part.is_empty()) {
-        path.push(safe(part));
-    }
-    path
-}
-
-/// Drop cached copies of this anchor from before `head`.
-pub fn drop_old(anchor: &str, head: u64) {
-    let dir = cache_root().join(safe(anchor));
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let keep = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u64>().ok())
-            == Some(head);
-        if !keep {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-fn cache_root() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".cache"));
-    base.join("sinkd")
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
-}
-
-fn safe(part: &str) -> String {
-    part.replace('/', "_")
 }
 
 /// What to show for one entry. `local` is the file on this machine, when it exists.

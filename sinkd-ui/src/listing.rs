@@ -1,10 +1,8 @@
-//! Hub listing display: sort, crumbs, sizes. Wire types come from `sinkd_proto`.
-//! Client browse reads the same row shape from local disk.
+//! Local listing display: sort, crumbs, sizes.
 
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use sinkd_client::{AnchorInfo, EntryInfo};
 use sinkd_core::Rules;
 
 use crate::config::{self, Draft};
@@ -18,35 +16,12 @@ pub struct HubAnchor {
     pub head: u64,
 }
 
-impl From<AnchorInfo> for HubAnchor {
-    fn from(anchor: AnchorInfo) -> Self {
-        Self {
-            key: anchor.key,
-            path: anchor.path,
-            user: anchor.user,
-            share: anchor.share,
-            head: anchor.head,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubEntry {
     pub dir: bool,
     pub name: String,
     pub size: u64,
     pub mtime: i64,
-}
-
-impl From<EntryInfo> for HubEntry {
-    fn from(entry: EntryInfo) -> Self {
-        Self {
-            dir: entry.dir,
-            name: entry.name,
-            size: entry.size,
-            mtime: entry.mtime,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,30 +160,54 @@ pub enum CrumbTrail {
     },
 }
 
-/// Keep `hub`, the anchor, and the last three. Fold the middle once the trail is longer than six.
-pub fn collapse_trail(trail: Vec<(String, String)>) -> CrumbTrail {
-    const HEAD: usize = 2;
+/// Keep the path through the anchor, then the last three. Fold the middle once the trail is longer than that.
+pub fn collapse_trail(trail: Vec<(String, String)>, head: usize) -> CrumbTrail {
     const TAIL: usize = 3;
-    if trail.len() <= HEAD + TAIL + 1 || trail.len() <= HEAD {
+    let head = head.max(1);
+    if trail.len() <= head + TAIL + 1 || trail.len() <= head {
         return CrumbTrail::Full(trail);
     }
     let split = trail.len() - TAIL;
     CrumbTrail::Collapsed {
-        head: trail[..HEAD].to_vec(),
-        hidden: trail[HEAD..split].to_vec(),
+        head: trail[..head].to_vec(),
+        hidden: trail[head..split].to_vec(),
         tail: trail[split..].to_vec(),
     }
 }
 
-/// The anchor root followed by one crumb per folder, each with the `dir` that jumps there.
-pub fn crumbs(root: &str, dir: &str) -> Vec<(String, String)> {
-    let mut out = vec![(root.to_string(), String::new())];
+/// Absolute path crumbs. Prefix segments jump back to the anchor list (`*`).
+pub fn local_crumbs(selected_path: &str, dir: &str) -> Vec<(String, String)> {
+    let mut trail = Vec::new();
+    let trimmed = selected_path.trim_end_matches('/');
+    if trimmed.starts_with('/') {
+        trail.push(("/".into(), "*".into()));
+    }
+    let parts: Vec<&str> = trimmed.split('/').filter(|part| !part.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let jump = if i + 1 == parts.len() {
+            String::new()
+        } else {
+            "*".into()
+        };
+        trail.push(((*part).to_string(), jump));
+    }
     let mut at = String::new();
     for part in dir.split('/').filter(|part| !part.is_empty()) {
         at = child(&at, part);
-        out.push((part.to_string(), at.clone()));
+        trail.push((part.to_string(), at.clone()));
     }
-    out
+    trail
+}
+
+/// How many leading crumbs name the synced folder, including `/` on an absolute path.
+pub fn crumb_head(selected_path: &str) -> usize {
+    let trimmed = selected_path.trim_end_matches('/');
+    let parts = trimmed.split('/').filter(|part| !part.is_empty()).count();
+    if trimmed.starts_with('/') {
+        parts + 1
+    } else {
+        parts.max(1)
+    }
 }
 
 pub fn size_text(bytes: u64) -> String {
@@ -294,23 +293,40 @@ mod tests {
 
     #[test]
     fn collapse_folds_the_middle() {
-        let trail: Vec<(String, String)> = ["hub", "a", "b", "c", "d", "e", "f"]
-            .into_iter()
-            .map(|name| (name.into(), name.into()))
-            .collect();
-        match collapse_trail(trail) {
+        let trail: Vec<(String, String)> =
+            ["/", "Users", "tony", "Downloads", "a", "b", "c", "d", "e"]
+                .into_iter()
+                .map(|name| (name.into(), name.into()))
+                .collect();
+        match collapse_trail(trail, 4) {
             CrumbTrail::Collapsed { head, hidden, tail } => {
-                assert_eq!(head[0].0, "hub");
-                assert_eq!(head[1].0, "a");
+                assert_eq!(head[0].0, "/");
+                assert_eq!(head[3].0, "Downloads");
                 assert_eq!(hidden.len(), 2);
-                assert_eq!(tail[0].0, "d");
+                assert_eq!(hidden[0].0, "a");
+                assert_eq!(tail[0].0, "c");
             }
             other => panic!("expected collapse, got {other:?}"),
         }
         assert!(matches!(
-            collapse_trail(vec![("hub".into(), String::new())]),
+            collapse_trail(vec![("anchors".into(), String::new())], 1),
             CrumbTrail::Full(_)
         ));
+    }
+
+    #[test]
+    fn local_crumbs_keep_the_absolute_path() {
+        assert_eq!(
+            local_crumbs("/Users/tony/Downloads", "notes"),
+            [
+                ("/".into(), "*".into()),
+                ("Users".into(), "*".into()),
+                ("tony".into(), "*".into()),
+                ("Downloads".into(), String::new()),
+                ("notes".into(), "notes".into()),
+            ]
+        );
+        assert_eq!(crumb_head("/Users/tony/Downloads"), 4);
     }
 
     #[test]
@@ -322,7 +338,11 @@ mod tests {
         std::fs::write(root.join("skip.log"), "x").unwrap();
         std::fs::write(root.join(".hidden"), "x").unwrap();
         let listed = client_dir(&root, "", &["*.log".into()]).unwrap();
-        let names: Vec<_> = listed.entries.iter().map(|entry| entry.name.as_str()).collect();
+        let names: Vec<_> = listed
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
         assert!(names.contains(&"keep"));
         assert!(!names.contains(&"skip.log"));
         assert!(!names.contains(&".hidden"));
@@ -333,14 +353,5 @@ mod tests {
     fn crumbs_walk_down_from_the_root() {
         assert_eq!(base_name("/data/notes/"), "notes");
         assert_eq!(base_name("/"), "/");
-        assert_eq!(crumbs("notes", ""), [("notes".into(), String::new())]);
-        assert_eq!(
-            crumbs("notes", "a/b"),
-            [
-                ("notes".into(), String::new()),
-                ("a".into(), "a".into()),
-                ("b".into(), "a/b".into()),
-            ]
-        );
     }
 }

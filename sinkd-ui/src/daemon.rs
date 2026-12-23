@@ -1,19 +1,14 @@
-//! Hub browse and download go through `sinkd_client`. Daemon lifecycle still uses the installed `sinkd` binary and its control socket.
+//! Daemon lifecycle uses the installed `sinkd` binary and its control socket. Pairing goes through `sinkd_client`.
 
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::time::Duration;
 
-use iced::futures::SinkExt;
-use sinkd_client::{parse_pair_target, HubClient};
+use sinkd_client::parse_pair_target;
 use sinkd_core::{control_sockets, notify, read_pair_code, state_dir, status_json};
 
-use crate::listing::{HubAnchor, HubDir};
 use crate::runtime;
-
-static HUB: Mutex<Option<HubClient>> = Mutex::new(None);
 
 pub fn running() -> bool {
     control_sockets()
@@ -66,64 +61,6 @@ pub fn status() -> Option<Status> {
 
 pub fn hub_code() -> Option<String> {
     read_pair_code(&state_dir("sinkd-srv"))
-}
-
-pub fn drop_hub() {
-    if let Ok(mut slot) = HUB.lock() {
-        if let Some(client) = slot.take() {
-            runtime::block_on(client.close()).ok();
-        }
-    }
-}
-
-fn with_hub<T>(
-    f: impl FnOnce(&HubClient) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + '_>>,
-) -> Result<T, String> {
-    runtime::block_on(async {
-        let client = {
-            let mut slot = HUB.lock().map_err(|_| "hub lock".to_string())?;
-            slot.take()
-        };
-        let client = match client {
-            Some(client) => client,
-            None => {
-                HubClient::open(
-                    Some(&sinkd_core::client_config_path()),
-                    &state_dir("sinkd"),
-                    None,
-                )
-                .await?
-            }
-        };
-        let result = f(&client).await;
-        if result.is_ok() {
-            if let Ok(mut slot) = HUB.lock() {
-                if slot.is_none() {
-                    *slot = Some(client);
-                    return result;
-                }
-            }
-        }
-        let _ = client.close().await;
-        result
-    })
-}
-
-pub fn anchors() -> Result<Vec<HubAnchor>, String> {
-    let rows = with_hub(|hub| Box::pin(hub.anchors()))?;
-    Ok(rows.into_iter().map(HubAnchor::from).collect())
-}
-
-pub fn list_dir(key: &str, dir: &str) -> Result<HubDir, String> {
-    let listing = with_hub(|hub| {
-        let key = key.to_string();
-        let dir = dir.to_string();
-        Box::pin(async move { hub.list(&key, &dir).await })
-    })?;
-    Ok(HubDir {
-        head: listing.head,
-        entries: listing.entries.into_iter().map(Into::into).collect(),
-    })
 }
 
 pub fn start_hub(sync_root: &str) -> Result<(), String> {
@@ -185,13 +122,7 @@ pub fn pair_local() -> Result<(), String> {
 pub fn pair_host(host: &str, code: Option<String>, pair_port: Option<u16>) -> Result<(), String> {
     let port = pair_port.unwrap_or(7449);
     let (host, port, code) = parse_pair_target(host, port, code)?;
-    runtime::block_on(sinkd_client::pair(
-        &state_dir("sinkd"),
-        &host,
-        port,
-        code,
-    ))?;
-    drop_hub();
+    runtime::block_on(sinkd_client::pair(&state_dir("sinkd"), &host, port, code))?;
     Ok(())
 }
 
@@ -274,75 +205,6 @@ pub fn open_path(path: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("{program}: {e}"))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GetUpdate {
-    Progress { bytes: u64, total: u64 },
-    Done { files: u64, bytes: u64 },
-}
-
-/// Copy one path and wait until it finishes. Preview uses this; downloads use [`get`].
-pub fn get_wait(key: String, path: String, out: std::path::PathBuf) -> Result<(), String> {
-    with_hub(|hub| {
-        Box::pin(async move { hub.get(key, path, &out, |_, _| {}, None).await.map(|_| ()) })
-    })
-}
-
-pub fn get(
-    key: String,
-    path: String,
-    out: std::path::PathBuf,
-) -> impl iced::futures::Stream<Item = Result<GetUpdate, String>> {
-    iced::stream::try_channel(16, async move |mut sender| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let result = with_hub(|hub| {
-                Box::pin(async move {
-                    hub.get(
-                        key,
-                        path,
-                        &out,
-                        move |bytes, total| {
-                            let _ = progress_tx.send(GetUpdate::Progress { bytes, total });
-                        },
-                        None,
-                    )
-                    .await
-                })
-            });
-            match result {
-                Ok(stats) => {
-                    let _ = tx.send(GetUpdate::Done {
-                        files: u64::try_from(stats.files).unwrap_or(0),
-                        bytes: u64::try_from(stats.bytes).unwrap_or(0),
-                    });
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
-        });
-        loop {
-            match rx.try_recv() {
-                Ok(update) => sender
-                    .send(update)
-                    .await
-                    .map_err(|_| "download closed".to_string())?,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if worker.is_finished() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(40));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-            }
-        }
-        match worker.join() {
-            Ok(result) => result,
-            Err(_) => Err("download stopped".into()),
-        }
-    })
 }
 
 extern "C" {

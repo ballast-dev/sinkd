@@ -98,7 +98,7 @@ function renderApp() {
     <section>
       <h2>Files</h2>
       <div id="crumbs" class="muted"></div>
-      <div id="files"></div>
+      <div id="files" class="tree"></div>
     </section>`;
   app.querySelector("#logout").onclick = async () => {
     await api("/api/logout", { method: "POST" });
@@ -106,7 +106,6 @@ function renderApp() {
   };
   app.querySelector("#pair").onclick = makePair;
   loadDash();
-  loadFiles("");
   if (window.__sinkdDash) clearInterval(window.__sinkdDash);
   window.__sinkdDash = setInterval(loadDash, 5000);
 }
@@ -120,6 +119,8 @@ async function loadDash() {
     return;
   }
   const disk = data.disk;
+  treeAnchors = data.anchors || [];
+  renderTree();
   app.querySelector("#stats").innerHTML = `
     <div class="stat"><b>${esc(bytes(disk.total - disk.free))}</b><span class="muted">used of ${esc(bytes(disk.total))}</span></div>
     <div class="stat"><b>${esc(bytes(disk.free))}</b><span class="muted">free</span></div>
@@ -205,36 +206,122 @@ async function makePair() {
   }
 }
 
-async function loadFiles(path) {
-  let data;
-  try {
-    data = await api(`/api/files?path=${encodeURIComponent(path)}`);
-  } catch (error) {
-    if (error.message !== "login") app.querySelector("#files").textContent = error.message;
+let treeAnchors = [];
+const treeOpen = new Set();
+const treeList = new Map();
+let treeHere = [];
+
+function groupName(anchor) {
+  return anchor.share ? "share" : anchor.user || "unknown";
+}
+
+function renderTree() {
+  const root = app.querySelector("#files");
+  const crumbs = app.querySelector("#crumbs");
+  if (!root || !crumbs) return;
+  crumbs.innerHTML = treeHere.length
+    ? treeHere.map((part) => esc(part)).join(" / ")
+    : `<span class="muted">Open a user, then a registered path.</span>`;
+  if (!treeAnchors.length) {
+    root.innerHTML = `<p class="muted">No anchors yet.</p>`;
     return;
   }
-  const parts = path ? path.split("/") : [];
-  const crumbs = [`<a href="#" data-dir="">store</a>`];
-  let built = "";
-  for (const part of parts) {
-    built = built ? `${built}/${part}` : part;
-    crumbs.push(`<a href="#" data-dir="${esc(built)}">${esc(part)}</a>`);
+  const groups = new Map();
+  for (const anchor of treeAnchors) {
+    const name = groupName(anchor);
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(anchor);
   }
-  app.querySelector("#crumbs").innerHTML = crumbs.join(" / ");
-  const rows = data.entries.map((entry) => {
-    const child = path ? `${path}/${entry.name}` : entry.name;
-    const name = entry.dir
-      ? `<a href="#" data-dir="${esc(child)}">${esc(entry.name)}/</a>`
-      : `<a href="/api/files/raw?path=${encodeURIComponent(child)}">${esc(entry.name)}</a>`;
-    return [name, entry.dir ? "" : esc(bytes(entry.size))];
+  const names = [...groups.keys()].sort((a, b) => {
+    if (a === "share") return 1;
+    if (b === "share") return -1;
+    return a.localeCompare(b);
   });
-  app.querySelector("#files").innerHTML = table(["Name", "Size"], rows);
-  for (const link of app.querySelectorAll("[data-dir]")) {
-    link.onclick = (event) => {
-      event.preventDefault();
-      loadFiles(link.dataset.dir);
-    };
+  root.innerHTML = names
+    .map((name) => {
+      const id = `user:${name}`;
+      const kids = groups
+        .get(name)
+        .slice()
+        .sort((a, b) => a.path.localeCompare(b.path) || a.key.localeCompare(b.key))
+        .map((anchor) => anchorNode(name, anchor))
+        .join("");
+      return node(id, name, "", treeOpen.has(id), kids);
+    })
+    .join("");
+  bindTree(root);
+}
+
+function anchorNode(group, anchor) {
+  const id = `anchor:${anchor.key}`;
+  const label = `${esc(anchor.path)} <span class="muted">${esc(group)}</span>`;
+  const kids = treeOpen.has(id) ? dirKids(anchor.key, "", [group, anchor.path]) : "";
+  return node(id, label, anchor.key, treeOpen.has(id), kids, true);
+}
+
+function dirKids(store, rel, crumbs) {
+  const listing = treeList.get(store);
+  if (!listing) return `<p class="muted">Loading…</p>`;
+  if (listing.error) return `<p class="error">${esc(listing.error)}</p>`;
+  if (!listing.entries.length) return `<p class="muted">Empty folder.</p>`;
+  return listing.entries
+    .map((entry) => {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      const path = `${store}/${child}`;
+      if (!entry.dir) {
+        return `<div class="leaf"><a href="/api/files/raw?path=${encodeURIComponent(path)}">${esc(entry.name)}</a> <span class="muted">${esc(bytes(entry.size))}</span></div>`;
+      }
+      const id = `dir:${path}`;
+      const kids = treeOpen.has(id) ? dirKids(path, "", crumbs.concat(entry.name)) : "";
+      return node(id, `${entry.name}/`, path, treeOpen.has(id), kids);
+    })
+    .join("");
+}
+
+function node(id, label, store, open, kids, rawLabel) {
+  const mark = open ? "▾" : "▸";
+  const text = rawLabel ? label : esc(label);
+  return `<div class="branch">
+    <button type="button" class="twist" data-id="${esc(id)}" data-store="${esc(store)}">${mark} ${text}</button>
+    ${open ? `<div class="kids">${kids}</div>` : ""}
+  </div>`;
+}
+
+function bindTree(root) {
+  for (const button of root.querySelectorAll("[data-id]")) {
+    button.onclick = () => toggleNode(button.dataset.id, button.dataset.store);
   }
+}
+
+async function toggleNode(id, store) {
+  if (treeOpen.has(id)) {
+    treeOpen.delete(id);
+    renderTree();
+    return;
+  }
+  treeOpen.add(id);
+  if (id.startsWith("user:")) treeHere = [id.slice(5)];
+  if (id.startsWith("anchor:")) {
+    const anchor = treeAnchors.find((row) => row.key === store);
+    treeHere = anchor ? [groupName(anchor), anchor.path] : [store];
+  }
+  if (id.startsWith("dir:")) {
+    const parts = store.split("/");
+    const key = parts.slice(0, 2).join("/");
+    const anchor = treeAnchors.find((row) => row.key === key);
+    treeHere = anchor
+      ? [groupName(anchor), anchor.path, ...parts.slice(2)]
+      : parts;
+  }
+  renderTree();
+  if (!store || treeList.has(store)) return;
+  try {
+    treeList.set(store, await api(`/api/files?path=${encodeURIComponent(store)}`));
+  } catch (error) {
+    if (error.message === "login") return;
+    treeList.set(store, { error: error.message, entries: [] });
+  }
+  renderTree();
 }
 
 fetch("/api/session")
