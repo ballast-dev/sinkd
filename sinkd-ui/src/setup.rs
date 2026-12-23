@@ -40,7 +40,12 @@ pub fn page(app: &App) -> Element<'_, Message> {
             column![
                 text("Folder to keep in step").size(12).color(style::MUTED),
                 row![
-                    text(if folder.is_empty() { "None chosen" } else { folder }).size(14),
+                    text(if folder.is_empty() {
+                        "None chosen"
+                    } else {
+                        folder
+                    })
+                    .size(14),
                     button(text("Choose").size(14))
                         .padding([8, 14])
                         .style(style::ghost)
@@ -66,7 +71,9 @@ pub fn page(app: &App) -> Element<'_, Message> {
                 )
                 .push(
                     column![
-                        text("6-digit code from the hub").size(12).color(style::MUTED),
+                        text("6-digit code from the hub")
+                            .size(12)
+                            .color(style::MUTED),
                         text_input("123456", &app.code)
                             .on_input(Message::Code)
                             .on_submit(Message::SetupFinish)
@@ -79,7 +86,9 @@ pub fn page(app: &App) -> Element<'_, Message> {
         } else if !app.hub_code.is_empty() {
             col = col.push(
                 column![
-                    text("Code for the other machine").size(12).color(style::MUTED),
+                    text("Code for the other machine")
+                        .size(12)
+                        .color(style::MUTED),
                     text(&app.hub_code).size(28).font(style::BOLD),
                     text("On the other machine, choose Connect to a hub and type this code.")
                         .size(13)
@@ -88,7 +97,8 @@ pub fn page(app: &App) -> Element<'_, Message> {
                 .spacing(6),
             );
         }
-        let ready = !app.busy && !folder.is_empty() && (app.setup_hub == Some(true) || client_ready(app));
+        let ready =
+            !app.busy && !folder.is_empty() && (app.setup_hub == Some(true) || client_ready(app));
         col = col.push(
             button(text(if app.busy { "Working..." } else { "Continue" }).size(14))
                 .padding([10, 18])

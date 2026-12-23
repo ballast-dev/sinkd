@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
 use tokio_util::io::ReaderStream;
 
-use crate::{unix_now, Hub, SharedHub};
+use crate::{clear_device_watches, delete_hub_copy, syncing_hosts, unix_now, Hub, SharedHub};
 
 #[derive(Clone)]
 struct Web {
@@ -371,16 +371,23 @@ async fn dashboard(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
     } else {
         fresh_usage(&web).await?
     };
-    let (disk, devices, events) = {
+    let (disk, devices, events, anchors) = {
         let hub = web.hub.lock().await;
         let disk = disk_space(&hub.sync_root).unwrap_or((0, 0));
-        (disk, devices_of(&hub), events_of(&hub))
+        let mut anchors = usage["anchors"].clone();
+        if let Some(rows) = anchors.as_array_mut() {
+            for row in rows {
+                let key = row["key"].as_str().unwrap_or("").to_string();
+                row["syncing"] = json!(syncing_hosts(&hub, &key));
+            }
+        }
+        (disk, devices_of(&hub), events_of(&hub), anchors)
     };
     Ok(Json(json!({
         "disk": { "total": disk.0, "free": disk.1 },
         "folders": usage["folders"],
         "files": usage["files"],
-        "anchors": usage["anchors"],
+        "anchors": anchors,
         "devices": devices,
         "events": events,
     })))
@@ -569,6 +576,7 @@ async fn revoke(
     let mut hub = web.hub.lock().await;
     hub.peers = load_peers(&web.state_dir).map_err(ApiError::bad)?;
     hub.seen.remove(&query.id);
+    clear_device_watches(&mut hub, &query.id).map_err(ApiError::bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -582,11 +590,14 @@ async fn forget(
     Query(query): Query<KeyQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let mut hub = web.hub.lock().await;
-    if hub.anchors.remove(&query.key).is_none() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "missing anchor"));
-    }
-    let root = hub.sync_root.clone();
-    crate::save_anchors(&hub, &root).map_err(ApiError::bad)?;
+    delete_hub_copy(&mut hub, &query.key).map_err(|message| {
+        if message == "missing anchor" {
+            ApiError::new(StatusCode::NOT_FOUND, message)
+        } else {
+            ApiError::bad(message)
+        }
+    })?;
+    *web.usage.lock().await = None;
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -153,13 +153,21 @@ async function loadDash() {
     ]),
   );
   app.querySelector("#anchors").innerHTML = table(
-    ["Anchor", "Path", "Size", ""],
-    data.anchors.map((anchor) => [
-      esc(anchor.key),
-      esc(anchor.path),
-      `<span class="size">${esc(bytes(anchor.bytes))} · ${esc(anchor.folders)} folders${anchor.share ? " · shared" : ""}</span>`,
-      `<button class="danger" data-forget="${esc(anchor.key)}" type="button">Forget</button>`,
-    ]),
+    ["Anchor", "Path", "Size", "Syncing", ""],
+    data.anchors.map((anchor) => {
+      const syncing = anchor.syncing || [];
+      return [
+        esc(anchor.key),
+        esc(anchor.path),
+        `<span class="size">${esc(bytes(anchor.bytes))} · ${esc(anchor.folders)} folders${anchor.share ? " · shared" : ""}</span>`,
+        syncing.length
+          ? esc(syncing.join(", "))
+          : `<span class="muted">No device is syncing this</span>`,
+        syncing.length
+          ? ""
+          : `<button class="danger" data-delete="${esc(anchor.key)}" data-path="${esc(anchor.path)}" type="button">Delete from hub</button>`,
+      ];
+    }),
   );
   app.querySelector("#events").innerHTML = data.events.length
     ? table(
@@ -173,15 +181,15 @@ async function loadDash() {
     : `<p class="muted">No syncs yet.</p>`;
   for (const button of app.querySelectorAll("[data-revoke]")) {
     button.onclick = async () => {
-      if (!confirm(`Revoke ${button.dataset.revoke}?`)) return;
+      if (!confirm(`Revoke ${button.dataset.revoke}? Its watch list is cleared.`)) return;
       await api(`/api/devices?id=${encodeURIComponent(button.dataset.revoke)}`, { method: "DELETE" });
       loadDash();
     };
   }
-  for (const button of app.querySelectorAll("[data-forget]")) {
+  for (const button of app.querySelectorAll("[data-delete]")) {
     button.onclick = async () => {
-      if (!confirm(`Forget ${button.dataset.forget}? Files stay on disk.`)) return;
-      await api(`/api/anchors?key=${encodeURIComponent(button.dataset.forget)}`, { method: "DELETE" });
+      if (!confirm(`Delete ${button.dataset.path} from the hub? This deletes the hub files. A device that adds the folder again will copy it back.`)) return;
+      await api(`/api/anchors?key=${encodeURIComponent(button.dataset.delete)}`, { method: "DELETE" });
       loadDash();
     };
   }

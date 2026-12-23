@@ -4,9 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use sinkd_core::{load_client_bundle, open_session, ClientBundle, Role};
-use sinkd_proto::{
-    rpc_key, AnchorInfo, Body, EntryInfo, Reply, Request, VERSION,
-};
+use sinkd_proto::{rpc_key, AnchorInfo, Body, EntryInfo, Reply, Request, VERSION};
 use sinkd_reflect::{sync_socket_with, Cancel, Opts, Side, Stats};
 
 use crate::{list_endpoint, place_download, rpc_call, staging_for};
@@ -55,6 +53,28 @@ impl HubClient {
         self.session.close().await.map_err(|e| e.to_string())
     }
 
+    pub async fn drop_anchor(
+        &self,
+        anchor_id: String,
+        user: String,
+        share: bool,
+        delete: bool,
+    ) -> Result<(), String> {
+        match self
+            .rpc(Body::Drop {
+                anchor_id,
+                user,
+                share,
+                delete,
+            })
+            .await?
+        {
+            Reply::Ok => Ok(()),
+            Reply::Failed { message } => Err(message),
+            _ => Err("unexpected reply".into()),
+        }
+    }
+
     pub async fn anchors(&self) -> Result<Vec<AnchorInfo>, String> {
         match self.rpc(Body::Anchors).await? {
             Reply::Anchors(anchors) => Ok(anchors),
@@ -88,9 +108,7 @@ impl HubClient {
         if out.exists() {
             return Err(format!("{} already exists", out.display()));
         }
-        let reply = self
-            .rpc(Body::Get { anchor_key, path })
-            .await?;
+        let reply = self.rpc(Body::Get { anchor_key, path }).await?;
         let (data_port, token, dir) = match reply {
             Reply::Granted {
                 data_port,
@@ -192,9 +210,7 @@ pub async fn get(
     progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<Stats, String> {
     let client = HubClient::open(config, state, server_override).await?;
-    let stats = client
-        .get(anchor_key, path, out, progress, None)
-        .await;
+    let stats = client.get(anchor_key, path, out, progress, None).await;
     let _ = client.close().await;
     stats
 }

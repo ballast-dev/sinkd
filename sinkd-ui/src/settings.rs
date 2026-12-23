@@ -12,7 +12,18 @@ use crate::{dot, style, App, Message};
 
 pub fn page(app: &App) -> Element<'_, Message> {
     let header = browser::settings_bar();
+    let body = settings_body(app);
+    if app.stop_ask.is_some() {
+        return iced::widget::Stack::with_children(vec![
+            column![header, body].into(),
+            stop_card(app),
+        ])
+        .into();
+    }
+    column![header, body].into()
+}
 
+fn settings_body(app: &App) -> Element<'_, Message> {
     let mut col = column![].spacing(16).max_width(760);
     if let Some(error) = &app.blocked {
         col = col.push(
@@ -39,7 +50,7 @@ pub fn page(app: &App) -> Element<'_, Message> {
         .push(shares(app));
 
     let body = crate::pane::scroll(container(col).padding([16, 12]).center_x(Length::Fill));
-    let mut page = column![header, body];
+    let mut page = column![body];
     if app.draft != app.saved
         || !app.new_anchor.trim().is_empty()
         || !app.new_share.trim().is_empty()
@@ -49,6 +60,57 @@ pub fn page(app: &App) -> Element<'_, Message> {
             .push(save_bar(app));
     }
     page.into()
+}
+
+fn stop_card(app: &App) -> Element<'_, Message> {
+    let Some(stopped) = &app.stop_ask else {
+        return Space::new().into();
+    };
+    let mut names = column![].spacing(2);
+    for (path, _) in stopped.iter().take(4) {
+        names = names.push(text(path).size(13).color(style::MUTED));
+    }
+    if stopped.len() > 4 {
+        names = names.push(
+            text(format!("and {} more", stopped.len() - 4))
+                .size(12)
+                .color(style::FAINT),
+        );
+    }
+    let card = container(
+        column![
+            text("Stop syncing these folders?").size(15).font(style::BOLD),
+            text("Files on this machine stay. The hub copy can stay, or be deleted if no other device is still syncing it.")
+                .size(13)
+                .color(style::MUTED),
+            names,
+            row![
+                button(text("Cancel").size(13))
+                    .padding([6, 14])
+                    .style(style::ghost)
+                    .on_press(Message::CancelStop),
+                button(text("Keep the hub copy").size(13))
+                    .padding([6, 14])
+                    .style(style::ghost)
+                    .on_press(Message::KeepHubCopy),
+                button(text("Delete the hub copy").size(13))
+                    .padding([6, 14])
+                    .style(style::ghost)
+                    .on_press(Message::DeleteHubCopy),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(420)
+    .style(style::tip);
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
 }
 
 fn connection(app: &App) -> Element<'_, Message> {
@@ -194,7 +256,7 @@ fn anchors(app: &App) -> Element<'_, Message> {
     ));
     section(
         "Anchors",
-        "Folders on this machine that sinkd syncs to the hub. Ignore takes comma-separated patterns; start one with ! to keep it.",
+        "Folders on this machine that sinkd syncs to the hub. Stop syncing leaves the files on this machine. Ignore takes comma-separated patterns; start one with ! to keep it.",
         list,
     )
 }
@@ -224,7 +286,7 @@ fn shares(app: &App) -> Element<'_, Message> {
     ));
     section(
         "Shares",
-        "Shared folders that sinkd syncs alongside your anchors.",
+        "Shared folders that sinkd syncs alongside your anchors. Stop syncing leaves the files on this machine.",
         list,
     )
 }
@@ -311,7 +373,7 @@ fn remove<'a>(message: Message) -> Element<'a, Message> {
             .padding(7)
             .style(style::danger_icon)
             .on_press(message),
-        "Remove",
+        "Stop syncing",
         tooltip::Position::Top,
     )
 }

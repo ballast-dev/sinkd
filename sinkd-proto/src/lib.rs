@@ -43,6 +43,26 @@ pub enum Body {
         anchor_key: String,
         path: String,
     },
+    /// Full set of folders this device syncs. Replaces the previous set.
+    Watch {
+        host: String,
+        user: String,
+        anchors: Vec<WatchAnchor>,
+    },
+    /// This device stopped watching one folder. `delete` asks to remove the hub copy.
+    Drop {
+        anchor_id: String,
+        user: String,
+        share: bool,
+        delete: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchAnchor {
+    pub anchor_id: String,
+    pub path: String,
+    pub share: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +88,7 @@ pub enum Reply {
         head: u64,
         entries: Vec<EntryInfo>,
     },
+    Ok,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +165,46 @@ mod tests {
         let bytes = encode(&req).expect("encode");
         let back: Request = decode(&bytes).expect("decode");
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn watch_and_drop_roundtrip() {
+        let watch = Request {
+            version: VERSION,
+            client_id: "abc".to_string(),
+            secret: [7; 32],
+            body: Body::Watch {
+                host: "macbook".to_string(),
+                user: "tony".to_string(),
+                anchors: vec![WatchAnchor {
+                    anchor_id: "ff".to_string(),
+                    path: "/data".to_string(),
+                    share: false,
+                }],
+            },
+        };
+        let bytes = encode(&watch).expect("encode");
+        let back: Request = decode(&bytes).expect("decode");
+        assert_eq!(back, watch);
+
+        let drop = Request {
+            version: VERSION,
+            client_id: "abc".to_string(),
+            secret: [7; 32],
+            body: Body::Drop {
+                anchor_id: "ff".to_string(),
+                user: "tony".to_string(),
+                share: false,
+                delete: true,
+            },
+        };
+        let bytes = encode(&drop).expect("encode");
+        let back: Request = decode(&bytes).expect("decode");
+        assert_eq!(back, drop);
+        assert_eq!(
+            decode::<Reply>(&encode(&Reply::Ok).unwrap()).unwrap(),
+            Reply::Ok
+        );
     }
 
     #[test]
