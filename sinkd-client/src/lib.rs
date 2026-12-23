@@ -227,6 +227,47 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     let mut rescan = tokio::time::interval(Duration::from_secs(30));
     rescan.tick().await;
 
+    // Watch events and the 30s rescan miss a clean folder the hub has never
+    // seen, including one whose local basis is left over from an older hub.
+    for watch in &watches {
+        if let Err(e) = pull(
+            &session,
+            &rpc,
+            &settings,
+            &bundle.id,
+            &bundle.secret,
+            watch,
+            false,
+            true,
+            &applying,
+            &live,
+            &paused,
+        )
+        .await
+        {
+            live.fail(&key_of(watch), &e);
+            log::warn!("{}: {e}", watch.path.display());
+            continue;
+        }
+        if let Err(e) = sync_anchor(
+            &session,
+            &rpc,
+            &settings,
+            &bundle.id,
+            &bundle.secret,
+            watch,
+            true,
+            &applying,
+            &live,
+            &paused,
+        )
+        .await
+        {
+            live.fail(&key_of(watch), &e);
+            log::warn!("{}: {e}", watch.path.display());
+        }
+    }
+
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("sigterm: {e}"))?;
     loop {

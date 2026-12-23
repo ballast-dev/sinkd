@@ -233,49 +233,59 @@ fn stamp(pixels: &mut [u8], width: u32, height: u32, red: u8, green: u8, blue: u
     }
 }
 
-/// Dock click after the window is closed. winit does not deliver AppKit reopen.
+/// Dock click after the window is closed. winit does not deliver AppKit reopen,
+/// and it panics if `NSApplication`'s delegate is replaced.
 #[cfg(target_os = "macos")]
 fn install_reopen(tx: futures_channel::mpsc::UnboundedSender<Command>) {
-    use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
-    use objc2::{define_class, DefinedClass, MainThreadOnly};
-    use objc2_app_kit::{NSApplication, NSApplicationDelegate};
-    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol};
+    use std::sync::OnceLock;
 
-    struct Ivars {
-        tx: futures_channel::mpsc::UnboundedSender<Command>,
+    use objc2::ffi;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, MethodImplementation, Sel};
+    use objc2::sel;
+
+    static REOPEN: OnceLock<futures_channel::mpsc::UnboundedSender<Command>> = OnceLock::new();
+    let _ = REOPEN.set(tx);
+
+    unsafe extern "C-unwind" fn reopen(
+        _this: &AnyObject,
+        _sel: Sel,
+        _app: &AnyObject,
+        _visible: Bool,
+    ) -> Bool {
+        if let Some(tx) = REOPEN.get() {
+            let _ = tx.unbounded_send(Command::Open);
+        }
+        Bool::YES
     }
 
-    define_class!(
-        #[unsafe(super = NSObject)]
-        #[thread_kind = MainThreadOnly]
-        #[ivars = Ivars]
-        struct Reopen;
+    unsafe extern "C-unwind" fn keep_running(
+        _this: &AnyObject,
+        _sel: Sel,
+        _app: &AnyObject,
+    ) -> Bool {
+        Bool::NO
+    }
 
-        unsafe impl NSObjectProtocol for Reopen {}
-
-        unsafe impl NSApplicationDelegate for Reopen {
-            #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-            fn reopen(&self, _sender: &NSApplication, _visible: bool) -> bool {
-                let _ = self.ivars().tx.unbounded_send(Command::Open);
-                true
-            }
-
-            #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
-            fn keep_running(&self, _sender: &NSApplication) -> bool {
-                false
-            }
-        }
-    );
-
-    let Some(mtm) = MainThreadMarker::new() else {
+    let Some(cls) = AnyClass::get(c"WinitApplicationDelegate") else {
         return;
     };
-    let delegate = Reopen::alloc(mtm).set_ivars(Ivars { tx });
-    let delegate: Retained<Reopen> = unsafe { objc2::msg_send![super(delegate), init] };
-    let app = NSApplication::sharedApplication(mtm);
-    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    std::mem::forget(delegate);
+    let cls = (cls as *const AnyClass).cast_mut();
+    let reopen = reopen as unsafe extern "C-unwind" fn(_, _, _, _) -> _;
+    let keep_running = keep_running as unsafe extern "C-unwind" fn(_, _, _) -> _;
+    unsafe {
+        let _ = ffi::class_addMethod(
+            cls,
+            sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+            reopen.__imp(),
+            c"B@:@B".as_ptr(),
+        );
+        let _ = ffi::class_addMethod(
+            cls,
+            sel!(applicationShouldTerminateAfterLastWindowClosed:),
+            keep_running.__imp(),
+            c"B@:@".as_ptr(),
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
