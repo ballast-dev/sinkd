@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Manager {
@@ -108,10 +109,24 @@ pub fn restart(manager: Manager) -> Result<(), String> {
             })
         }
         Manager::Launchd | Manager::Direct => {
-            if running(manager) {
+            // stop() only writes the control socket. start() treats a still-open
+            // socket as success, so wait until the old process is actually gone.
+            if crate::daemon::running() {
                 crate::daemon::stop()?;
+                if !wait_running(false) {
+                    return Err("sinkd did not stop".into());
+                }
             }
-            crate::daemon::start()
+            if manager == Manager::Launchd {
+                set(manager, true)?;
+            } else {
+                crate::daemon::start()?;
+            }
+            if wait_running(true) {
+                Ok(())
+            } else {
+                Err("sinkd did not start".into())
+            }
         }
     }
 }
@@ -146,6 +161,16 @@ fn sockets() -> impl Iterator<Item = PathBuf> {
 
 fn connected(path: &std::path::Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+fn wait_running(want: bool) -> bool {
+    for _ in 0..50 {
+        if crate::daemon::running() == want {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    crate::daemon::running() == want
 }
 
 fn unit_present(args: &[&str]) -> bool {

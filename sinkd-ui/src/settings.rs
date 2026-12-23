@@ -40,7 +40,10 @@ pub fn page(app: &App) -> Element<'_, Message> {
 
     let body = crate::pane::scroll(container(col).padding([16, 12]).center_x(Length::Fill));
     let mut page = column![header, body];
-    if app.draft != app.saved {
+    if app.draft != app.saved
+        || !app.new_anchor.trim().is_empty()
+        || !app.new_share.trim().is_empty()
+    {
         page = page
             .push(rule::horizontal(1).style(style::divider))
             .push(save_bar(app));

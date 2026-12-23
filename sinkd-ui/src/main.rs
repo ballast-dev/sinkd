@@ -211,6 +211,8 @@ struct App {
     /// `Some(true)` when this machine is the hub. `None` until the first-run choice.
     setup_hub: Option<bool>,
     hub_code: String,
+    /// After a settings save, keep listing until the hub shows the new folders.
+    await_hub: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +362,7 @@ impl App {
             show_in: None,
             setup_hub: None,
             hub_code: String::new(),
+            await_hub: None,
         };
         let hidden = std::env::args().any(|arg| arg == "--tray");
         let open = if hidden {
@@ -410,6 +413,20 @@ impl App {
                     if let Some(code) = daemon::hub_code() {
                         self.hub_code = code;
                     }
+                }
+                if self
+                    .await_hub
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+                    && !self.loading
+                    && !self.hub_ready()
+                {
+                    return self.update(Message::Refresh);
+                }
+                if self
+                    .await_hub
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(30))
+                {
+                    self.await_hub = None;
                 }
                 Task::none()
             }
@@ -938,8 +955,9 @@ impl App {
                         self.hub_code = code;
                     }
                 }
-                // Saving settings restarts sinkd; reload the listing so new anchors show without F5.
+                // Saving settings restarts sinkd; keep listing until the hub shows the new folders.
                 if ok && self.running {
+                    self.await_hub = Some(Instant::now());
                     self.update(Message::Refresh)
                 } else {
                     Task::none()
@@ -962,6 +980,9 @@ impl App {
                     self.gone
                         .retain(|(key, rel)| !rel.is_empty() || keys.contains(key));
                     self.hub = anchors;
+                    if self.await_hub.is_some() && self.hub_ready() {
+                        self.await_hub = None;
+                    }
                     self.hub
                         .retain(|anchor| !self.gone.contains(&(anchor.key.clone(), String::new())));
                     let gone = self
@@ -1770,6 +1791,7 @@ impl App {
             self.note(error, true);
             return Task::none();
         }
+        self.take_pending();
         if let Err(error) = config::save(&config::path(), &self.draft) {
             self.note(error, true);
             return Task::none();
@@ -1779,6 +1801,7 @@ impl App {
             self.note("Settings saved", false);
             return Task::none();
         }
+        self.await_hub = Some(Instant::now());
         self.busy = true;
         self.note("Saved, restarting sinkd so the new anchors apply", false);
         let manager = self.manager;
@@ -1786,6 +1809,47 @@ impl App {
             async move { service::restart(manager).map(|()| "Saved and restarted sinkd".into()) },
             Message::Done,
         )
+    }
+
+    fn take_pending(&mut self) {
+        let path = self.new_anchor.trim().to_string();
+        if !path.is_empty()
+            && !self
+                .draft
+                .anchors
+                .iter()
+                .any(|anchor| same_folder(&anchor.path, &path))
+        {
+            self.draft.anchors.push(AnchorDraft {
+                path,
+                ignore: String::new(),
+            });
+        }
+        self.new_anchor.clear();
+        let share = self.new_share.trim().to_string();
+        if !share.is_empty()
+            && !self
+                .draft
+                .shares
+                .iter()
+                .any(|existing| same_folder(existing, &share))
+        {
+            self.draft.shares.push(share);
+        }
+        self.new_share.clear();
+    }
+
+    fn hub_ready(&self) -> bool {
+        self.saved
+            .anchors
+            .iter()
+            .map(|anchor| anchor.path.as_str())
+            .chain(self.saved.shares.iter().map(String::as_str))
+            .all(|path| {
+                self.hub
+                    .iter()
+                    .any(|anchor| same_folder(&anchor.path, path))
+            })
     }
 
     fn show_window(&mut self, pair: bool) -> Task<Message> {
@@ -2285,6 +2349,10 @@ fn fetch(anchors: bool, key: Option<String>, dir: String) -> Result<Fetched, Str
     Ok(Fetched { anchors, dir })
 }
 
+fn same_folder(left: &str, right: &str) -> bool {
+    sinkd_core::expand(left) == sinkd_core::expand(right)
+}
+
 fn drop_hidden(
     gone: &BTreeSet<(String, String)>,
     entries: &mut Vec<HubEntry>,
@@ -2311,4 +2379,17 @@ fn purge_paths(victims: &[Victim]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_folder;
+
+    #[test]
+    fn tilde_and_home_are_the_same_folder() {
+        let home = sinkd_core::expand("~");
+        let docs = home.join("Documents");
+        assert!(same_folder("~/Documents", &docs.to_string_lossy()));
+        assert!(!same_folder("~/Documents", "~/Downloads"));
+    }
 }

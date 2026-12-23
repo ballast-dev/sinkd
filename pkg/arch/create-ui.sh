@@ -17,7 +17,7 @@ if ! command -v makepkg >/dev/null 2>&1; then
   exit 1
 fi
 
-VERSION=$(bump print ../bump.toml)
+VERSION=$(bump print)
 
 case "$(uname -m)" in
   x86_64|aarch64) ;;
@@ -29,11 +29,21 @@ mkdir -p "${OUT}"
 # makepkg otherwise leaves the archive in its temp dir, which is not the mount.
 export PKGDEST="${OUT}"
 
-TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/../target}"
-BIN="${SINKD_UI_BIN:-${TARGET_DIR}/release/sinkd-ui}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
+HOST=$(rustc --print host-tuple)
+BIN="${SINKD_UI_BIN:-}"
+if [[ -z "${BIN}" ]]; then
+  for candidate in "${TARGET_DIR}/${HOST}/release/sinkd-ui" "${TARGET_DIR}/release/sinkd-ui"; do
+    if [[ -f "${candidate}" ]]; then
+      BIN="${candidate}"
+      break
+    fi
+  done
+fi
 if [[ ! -f "${BIN}" ]]; then
-  echo "Building ${BIN}"
-  (cd "${ROOT}/.." && cargo build -p sinkd-ui --release --locked --target "$(rustc -vV | awk '/^host:/ { print $2 }')")
+  echo "Building sinkd-ui"
+  (cd "${ROOT}" && cargo build -p sinkd-ui --release --locked --target "${HOST}")
+  BIN="${TARGET_DIR}/${HOST}/release/sinkd-ui"
 fi
 
 # Packages that own the shared libraries this binary links or opens by name.
@@ -98,23 +108,25 @@ makedepends=()
 options=('!lto' '!debug')
 
 build() {
-  cd "$ROOT/.."
-  _bin="\${CARGO_TARGET_DIR:-$ROOT/../target}/release/sinkd-ui"
+  cd "$ROOT"
+  _host="\$(rustc --print host-tuple)"
+  _bin="\${CARGO_TARGET_DIR:-$ROOT/target}/\${_host}/release/sinkd-ui"
   if [[ -s "\$_bin" ]]; then
     return 0
   fi
   export PATH="\$HOME/.cargo/bin:\$PATH"
-  cargo build -p sinkd-ui --release --locked --target "\$(rustc -vV | awk '/^host:/ { print \$2 }')"
+  cargo build -p sinkd-ui --release --locked --target "\${_host}"
 }
 
 package() {
-  _bin="\${CARGO_TARGET_DIR:-$ROOT/../target}/release/sinkd-ui"
+  _host="\$(rustc --print host-tuple)"
+  _bin="\${CARGO_TARGET_DIR:-$ROOT/target}/\${_host}/release/sinkd-ui"
   install -Dm755 "\${_bin}" "\${pkgdir}/usr/bin/sinkd-ui"
-  install -Dm644 "$ROOT/pkg/sinkd-ui.desktop" "\${pkgdir}/usr/share/applications/sinkd-ui.desktop"
-  install -Dm644 "$ROOT/pkg/sinkd-ui-autostart.desktop" "\${pkgdir}/etc/xdg/autostart/sinkd-ui.desktop"
-  install -Dm644 "$ROOT/assets/brand/mark.svg" "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
+  install -Dm644 "$ROOT/pkg/desktop/sinkd-ui.desktop" "\${pkgdir}/usr/share/applications/sinkd-ui.desktop"
+  install -Dm644 "$ROOT/pkg/desktop/sinkd-ui-autostart.desktop" "\${pkgdir}/etc/xdg/autostart/sinkd-ui.desktop"
+  install -Dm644 "$ROOT/sinkd-ui/assets/brand/mark.svg" "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
   for size in 22 32 48 64 128 256 512; do
-    install -Dm644 "$ROOT/assets/brand/\${size}.png" \\
+    install -Dm644 "$ROOT/sinkd-ui/assets/brand/\${size}.png" \\
       "\${pkgdir}/usr/share/icons/hicolor/\${size}x\${size}/apps/sinkd-ui.png"
   done
   install -Dm644 "$ROOT/pkg/copyright" "\${pkgdir}/usr/share/licenses/\${pkgname}/copyright"

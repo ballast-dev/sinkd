@@ -8,7 +8,6 @@ target/
 
 # packaging artifacts
 pkg/artifacts/
-sinkd-ui/pkg/artifacts/
 pkg/**/__gen/
 
 scenario/docker/bin/
