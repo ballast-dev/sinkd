@@ -1,3 +1,9 @@
+@font-face {
+  font-family: Moonhouse;
+  src: url("/moonhouse.ttf") format("truetype");
+  font-display: swap;
+}
+
 :root {
   color-scheme: dark;
   --bg: #141614;
@@ -39,7 +45,13 @@ body.browse main {
 }
 
 h1 { font-size: 22px; font-weight: 600; margin: 0; }
-h1.brand { display: flex; align-items: center; gap: 8px; }
+h1.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: Moonhouse, "Segoe UI", sans-serif;
+  font-weight: 400;
+}
 h2 { font-size: 15px; font-weight: 600; margin: 0 0 12px; }
 
 header {
@@ -57,22 +69,43 @@ header.browse-bar {
   flex-wrap: wrap;
 }
 
+header.browse-bar .row { margin-left: auto; }
+
 .crumbs {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: 1;
+  gap: 1px;
   min-width: 0;
   overflow: auto;
   white-space: nowrap;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.crumbs .sep {
+  color: var(--muted);
+  padding: 0 1px;
 }
 
 .crumbs button {
   background: transparent;
   border: 0;
-  padding: 4px 2px;
+  border-radius: 6px;
+  padding: 2px 5px;
   color: var(--text);
 }
+
+.crumbs button.hub {
+  color: var(--accent);
+  box-shadow: 0 0 10px rgba(125, 206, 160, 0.55);
+}
+
+.crumbs button.user {
+  color: #9ec0f0;
+  box-shadow: 0 0 10px rgba(110, 160, 230, 0.55);
+}
+
+.crumbs button.path { color: #fff; }
 
 section {
   background: var(--panel);
@@ -142,6 +175,13 @@ a.primary-link { display: inline-block; padding: 8px 12px; border-radius: 8px; b
 #up { min-width: 40px; font-size: 18px; line-height: 1; padding: 6px 10px; }
 .pad { padding: 12px; }
 .preview-file { padding: 16px; }
+.preview-file img { display: block; max-width: 100%; height: auto; margin-top: 12px; }
+.preview-file pre {
+  margin: 12px 0 0;
+  white-space: pre-wrap;
+  overflow: auto;
+  font-size: 12px;
+}
 
 .qr { background: white; padding: 8px; border-radius: 8px; display: inline-block; }
 .qr svg { display: block; }

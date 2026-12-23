@@ -25,6 +25,11 @@ pub const BOLD: Font = Font {
     ..Font::DEFAULT
 };
 
+pub const WORDMARK: Font = Font {
+    family: font::Family::Name("moonhouse"),
+    ..Font::DEFAULT
+};
+
 const RADIUS: f32 = 6.0;
 
 pub fn theme() -> Theme {

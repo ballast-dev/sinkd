@@ -113,6 +113,7 @@ fn main() -> iced::Result {
         .title(title)
         .theme(theme)
         .subscription(subscription)
+        .font(include_bytes!("../assets/fonts/moonhouse.ttf"))
         .run()
 }
 

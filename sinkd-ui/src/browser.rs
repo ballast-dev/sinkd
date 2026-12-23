@@ -364,7 +364,7 @@ fn right_pane(app: &App) -> Element<'_, Message> {
     };
     let mut actions = row![].spacing(4).align_y(Alignment::Center);
     actions = actions.push(tip(
-        pane::icon_button(Icon::FolderOpen, Some(expand)),
+        pane::icon_button(Icon::Expand, Some(expand)),
         if entry.dir {
             "Open this folder"
         } else {
@@ -485,6 +485,7 @@ fn toolbar(app: &App) -> Element<'_, Message> {
     container(
         row![
             brand,
+            text("sinkd").font(style::WORDMARK).size(18),
             up,
             container(breadcrumb_row(app))
                 .width(Length::Fill)
@@ -535,8 +536,11 @@ fn breadcrumb_row(app: &App) -> Element<'_, Message> {
     match collapsed {
         CrumbTrail::Full(items) => {
             let last = items.len().saturating_sub(1);
+            let mut after_root = false;
             for (i, (label, dir)) in items.into_iter().enumerate() {
-                path = append_crumb(path, label, dir, i == last, index);
+                let root = label == "/";
+                path = append_crumb(path, label, dir, i == last, index > 0 && !after_root);
+                after_root = root;
                 index += 1;
             }
         }
@@ -546,8 +550,11 @@ fn breadcrumb_row(app: &App) -> Element<'_, Message> {
             tail,
         } => {
             let last = head.len() + tail.len();
+            let mut after_root = false;
             for (label, dir) in head {
-                path = append_crumb(path, label, dir, false, index);
+                let root = label == "/";
+                path = append_crumb(path, label, dir, false, index > 0 && !after_root);
+                after_root = root;
                 index += 1;
             }
             path = path.push(text("/").size(14).color(style::FAINT));
@@ -558,7 +565,7 @@ fn breadcrumb_row(app: &App) -> Element<'_, Message> {
                     .on_press(Message::ToggleCrumbMenu),
             );
             for (label, dir) in tail {
-                path = append_crumb(path, label, dir, index + 1 == last, index + 1);
+                path = append_crumb(path, label, dir, index + 1 == last, true);
                 index += 1;
             }
         }
@@ -579,9 +586,9 @@ fn append_crumb(
     label: String,
     dir: String,
     here: bool,
-    index: usize,
+    sep: bool,
 ) -> row::Row<'_, Message> {
-    let path = if index > 0 {
+    let path = if sep {
         path.push(text("/").size(14).color(style::FAINT))
     } else {
         path
