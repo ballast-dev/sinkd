@@ -9,13 +9,26 @@ OUT="${ROOT}/pkg/artifacts"
 mkdir -p "${OUT}"
 
 if command -v bump >/dev/null 2>&1; then
-  VERSION=$(bump print "${ROOT}/../bump.toml")
+  VERSION=$(bump print "${ROOT}/bump.toml")
   VERSION=${VERSION#v}
 else
   VERSION=0.0.0
 fi
 
-UI="${SINKD_UI_BIN:-${ROOT}/../target/release/sinkd-ui}"
+HOST=$(rustc --print host-tuple)
+UI="${SINKD_UI_BIN:-}"
+if [[ -z "${UI}" ]]; then
+  for candidate in \
+    "${CARGO_TARGET_DIR:-${ROOT}/target}/${HOST}/release/sinkd-ui" \
+    "${ROOT}/target/${HOST}/release/sinkd-ui" \
+    "${ROOT}/target/release/sinkd-ui"; do
+    if [[ -f "${candidate}" ]]; then
+      UI="${candidate}"
+      break
+    fi
+  done
+fi
+UI="${UI:-${CARGO_TARGET_DIR:-${ROOT}/target}/${HOST}/release/sinkd-ui}"
 SINKD_BIN="${SINKD_BIN:-$(which sinkd)}"
 SINKD_SRV_BIN="${SINKD_SRV_BIN:-$(which sinkd-srv)}"
 
@@ -28,8 +41,9 @@ pick() {
   fi
   local candidate
   for candidate in \
-    "${ROOT}/../target/aarch64-apple-darwin/release/${name}" \
-    "${ROOT}/../target/release/${name}"; do
+    "${CARGO_TARGET_DIR:-${ROOT}/target}/${HOST}/release/${name}" \
+    "${ROOT}/target/${HOST}/release/${name}" \
+    "${ROOT}/target/release/${name}"; do
     if [[ -f "${candidate}" ]]; then
       printf '%s\n' "${candidate}"
       return
@@ -41,7 +55,7 @@ pick() {
 
 if [[ ! -f "${UI}" ]]; then
   echo "Building ${UI}"
-  (cd "${ROOT}/.." && cargo build -p sinkd-ui --release --locked --target aarch64-apple-darwin)
+  (cd "${ROOT}" && cargo build -p sinkd-ui --release --locked --target aarch64-apple-darwin)
 fi
 [[ -f "${UI}" ]] || {
   echo "Missing sinkd-ui at ${UI}" >&2
@@ -58,7 +72,7 @@ cp "${UI}" "${APP}/Contents/MacOS/sinkd-ui"
 cp "${SINKD_BIN}" "${APP}/Contents/MacOS/sinkd"
 cp "${SINKD_SRV_BIN}" "${APP}/Contents/MacOS/sinkd-srv"
 chmod 755 "${APP}/Contents/MacOS/"*
-cp "${ROOT}/assets/brand/sinkd.icns" "${APP}/Contents/Resources/sinkd.icns"
+cp "${ROOT}/sinkd-ui/assets/brand/sinkd.icns" "${APP}/Contents/Resources/sinkd.icns"
 
 cat >"${APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -17,7 +17,7 @@ if ! command -v bump >/dev/null 2>&1; then
   exit 1
 fi
 
-VERSION=$(bump print "${ROOT}/../bump.toml")
+VERSION=$(bump print "${ROOT}/bump.toml")
 
 DEB_ARCH=$(dpkg --print-architecture)
 case "${DEB_ARCH}" in
@@ -28,11 +28,21 @@ esac
 OUT="${ROOT}/pkg/artifacts"
 mkdir -p "${OUT}"
 
-TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/../target}"
-BIN="${SINKD_UI_BIN:-${TARGET_DIR}/release/sinkd-ui}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
+HOST=$(rustc --print host-tuple)
+BIN="${SINKD_UI_BIN:-}"
+if [[ -z "${BIN}" ]]; then
+  for candidate in "${TARGET_DIR}/${HOST}/release/sinkd-ui" "${TARGET_DIR}/release/sinkd-ui"; do
+    if [[ -f "${candidate}" ]]; then
+      BIN="${candidate}"
+      break
+    fi
+  done
+fi
 if [[ ! -f "${BIN}" ]]; then
-  echo "Building ${BIN}"
-  (cd "${ROOT}/.." && cargo build -p sinkd-ui --release --locked --target "$(rustc -vV | awk '/^host:/ { print $2 }')")
+  echo "Building sinkd-ui"
+  (cd "${ROOT}" && cargo build -p sinkd-ui --release --locked --target "${HOST}")
+  BIN="${TARGET_DIR}/${HOST}/release/sinkd-ui"
 fi
 if [[ ! -f "${BIN}" ]]; then
   echo "Missing binary at ${BIN}." >&2
@@ -92,12 +102,12 @@ install -d \
   "${STAGE}/DEBIAN"
 
 install "${BIN}" "${STAGE}/usr/bin/sinkd-ui"
-install -m 644 "${ROOT}/pkg/sinkd-ui.desktop" "${STAGE}/usr/share/applications/sinkd-ui.desktop"
-install -m 644 "${ROOT}/pkg/sinkd-ui-autostart.desktop" "${STAGE}/etc/xdg/autostart/sinkd-ui.desktop"
-install -m 644 "${ROOT}/assets/brand/mark.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
+install -m 644 "${ROOT}/pkg/desktop/sinkd-ui.desktop" "${STAGE}/usr/share/applications/sinkd-ui.desktop"
+install -m 644 "${ROOT}/pkg/desktop/sinkd-ui-autostart.desktop" "${STAGE}/etc/xdg/autostart/sinkd-ui.desktop"
+install -m 644 "${ROOT}/sinkd-ui/assets/brand/mark.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
 for size in 22 32 48 64 128 256 512; do
   install -d "${STAGE}/usr/share/icons/hicolor/${size}x${size}/apps"
-  install -m 644 "${ROOT}/assets/brand/${size}.png" \
+  install -m 644 "${ROOT}/sinkd-ui/assets/brand/${size}.png" \
     "${STAGE}/usr/share/icons/hicolor/${size}x${size}/apps/sinkd-ui.png"
 done
 install -m 644 "${ROOT}/pkg/copyright" "${STAGE}/usr/share/doc/sinkd-ui/copyright"

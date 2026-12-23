@@ -8,6 +8,10 @@ target_dir := env_var_or_default("CARGO_TARGET_DIR", source_directory() / "../ta
 bins:
     cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd -p sinkd-srv --release --locked
 
+# Host sinkd-ui for the desktop packages.
+ui-bins:
+    cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd-ui --release --locked --target {{host}}
+
 # Arch package (.pkg.tar.zst) into pkg/artifacts/.
 arch: bins
     bash {{source_directory()}}/arch/create.sh
@@ -15,6 +19,14 @@ arch: bins
 # Debian package (.deb) into pkg/artifacts/.
 debian: bins
     bash {{source_directory()}}/debian/create.sh
+
+# Arch desktop package into pkg/artifacts/.
+ui-arch: ui-bins
+    bash {{source_directory()}}/arch/create-ui.sh
+
+# Debian desktop package into pkg/artifacts/.
+ui-debian: ui-bins
+    bash {{source_directory()}}/debian/create-ui.sh
 
 # Homebrew bottle (.bottle.tar.gz) into pkg/artifacts/.
 # brew install puts the formula in Homebrew's prefix so `brew bottle` can pack it.
@@ -42,12 +54,37 @@ brew:
     mv -f "${bottles[@]}" "$out/"
     printf 'Wrote %s\n' "$out/${bottles[0]##*/}"
 
+# Homebrew desktop bottle into pkg/artifacts/.
+ui-brew:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v brew >/dev/null 2>&1; then
+      echo "brew not found." >&2
+      exit 1
+    fi
+    out="{{source_directory()}}/artifacts"
+    mkdir -p "$out"
+    formula="{{source_directory()}}/brew/sinkd-ui.rb"
+    brew install --HEAD --build-bottle "$formula"
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    cd "$dir"
+    brew bottle --json sinkd-ui > bottle.json
+    shopt -s nullglob
+    bottles=(./*.bottle.tar.gz)
+    if [[ ${#bottles[@]} -eq 0 ]]; then
+      echo "brew bottle wrote no archive" >&2
+      exit 1
+    fi
+    mv -f "${bottles[@]}" "$out/"
+    printf 'Wrote %s\n' "$out/${bottles[0]##*/}"
+
 # Ad-hoc signed Mac dmg with sinkd, sinkd-srv, and sinkd-ui.
 dmg:
     cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd -p sinkd-srv -p sinkd-ui --release --locked --target {{host}}
     SINKD_BIN="{{target_dir}}/{{host}}/release/sinkd" \
     SINKD_SRV_BIN="{{target_dir}}/{{host}}/release/sinkd-srv" \
     SINKD_UI_BIN="{{target_dir}}/{{host}}/release/sinkd-ui" \
-    bash {{source_directory()}}/../sinkd-ui/pkg/macos/create.sh
+    bash {{source_directory()}}/macos/create.sh
 
 build: arch brew debian

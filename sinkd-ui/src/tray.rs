@@ -59,6 +59,7 @@ pub fn install() -> Option<Handle> {
     }
     #[cfg(target_os = "macos")]
     {
+        install_reopen(tx.clone());
         MacTray::new(tx).ok().map(|tray| Handle {
             inner: Mutex::new(tray),
         })
@@ -230,6 +231,51 @@ fn stamp(pixels: &mut [u8], width: u32, height: u32, red: u8, green: u8, blue: u
             pixels[index + 3] = 0xff;
         }
     }
+}
+
+/// Dock click after the window is closed. winit does not deliver AppKit reopen.
+#[cfg(target_os = "macos")]
+fn install_reopen(tx: futures_channel::mpsc::UnboundedSender<Command>) {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2::{define_class, DefinedClass, MainThreadOnly};
+    use objc2_app_kit::{NSApplication, NSApplicationDelegate};
+    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol};
+
+    struct Ivars {
+        tx: futures_channel::mpsc::UnboundedSender<Command>,
+    }
+
+    define_class!(
+        #[unsafe(super = NSObject)]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Ivars]
+        struct Reopen;
+
+        unsafe impl NSObjectProtocol for Reopen {}
+
+        unsafe impl NSApplicationDelegate for Reopen {
+            #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+            fn reopen(&self, _sender: &NSApplication, _visible: bool) -> bool {
+                let _ = self.ivars().tx.unbounded_send(Command::Open);
+                true
+            }
+
+            #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+            fn keep_running(&self, _sender: &NSApplication) -> bool {
+                false
+            }
+        }
+    );
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let delegate = Reopen::alloc(mtm).set_ivars(Ivars { tx });
+    let delegate: Retained<Reopen> = unsafe { objc2::msg_send![super(delegate), init] };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    std::mem::forget(delegate);
 }
 
 #[cfg(target_os = "macos")]
