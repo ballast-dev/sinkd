@@ -1,3 +1,9 @@
+#        _____       ______ _________
+# __________(_)_________  /_______  /
+# __  ___/_  /__  __ \_  //_/  __  / 
+# _(__  )_  / _  / / /  ,<  / /_/ /  
+# /____/ /_/  /_/ /_//_/|_| \__,_/   
+
 # Optional. Flags on the command line override this file.
 # Uncomment what you need. .gitignore is honored. A later ! line puts a child back.
 # server = "192.168.1.20"

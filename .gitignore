@@ -9,6 +9,7 @@ target/
 # packaging artifacts
 pkg/artifacts/
 pkg/**/__gen/
+dist/
 
 scenario/docker/bin/
 pkg/docker/out/

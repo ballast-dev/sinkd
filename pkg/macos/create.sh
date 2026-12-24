@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Assemble sinkd.app, ad-hoc sign it, and wrap a drag-to-Applications dmg.
-# codesign and hdiutil are macOS. STAGE_ONLY=1 stops after the .app, for a layout check.
+# Assemble sinkd.app, ad-hoc sign it, and wrap a macOS installer .pkg.
+# Also writes the CLI tarball install.sh expects.
+# codesign, pkgbuild, and productbuild are macOS. STAGE_ONLY=1 stops after the .app.
 set -euo pipefail
+export COPYFILE_DISABLE=1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
@@ -117,14 +119,65 @@ if [[ -n "${STAGE_ONLY:-}" ]]; then
 fi
 
 if [[ "$(uname -s)" != Darwin ]]; then
-  echo "dmg needs macOS (codesign, hdiutil). Re-run with STAGE_ONLY=1 to check the app layout." >&2
+  echo "pkg needs macOS (codesign, pkgbuild, productbuild). Re-run with STAGE_ONLY=1 to check the app layout." >&2
   exit 1
 fi
 
 codesign --force --deep --sign - "${APP}"
-ln -s /Applications "${STAGE}/Applications"
-DMG="${OUT}/sinkd-${VERSION}-macos-arm64.dmg"
-rm -f "${DMG}"
-hdiutil create -volname sinkd -srcfolder "${STAGE}" -ov -format UDZO "${DMG}"
-cp "${DMG}" "${OUT}/sinkd-macos-arm64.dmg"
-echo "Wrote ${DMG}"
+
+PAYLOAD="${STAGE}/payload"
+mkdir -p "${PAYLOAD}/Applications" "${PAYLOAD}/usr/local/bin"
+cp -R "${APP}" "${PAYLOAD}/Applications/sinkd.app"
+cp "${SINKD_BIN}" "${PAYLOAD}/usr/local/bin/sinkd"
+cp "${SINKD_SRV_BIN}" "${PAYLOAD}/usr/local/bin/sinkd-srv"
+chmod 755 "${PAYLOAD}/usr/local/bin/sinkd" "${PAYLOAD}/usr/local/bin/sinkd-srv"
+
+SCRIPTS="${STAGE}/scripts"
+mkdir -p "${SCRIPTS}"
+cat >"${SCRIPTS}/postinstall" <<'EOF'
+#!/bin/sh
+mkdir -p /usr/local/bin
+exit 0
+EOF
+chmod 755 "${SCRIPTS}/postinstall"
+
+COMPONENT="${STAGE}/sinkd-component.pkg"
+pkgbuild \
+  --root "${PAYLOAD}" \
+  --identifier dev.ballast.sinkd \
+  --version "${VERSION}" \
+  --install-location / \
+  --scripts "${SCRIPTS}" \
+  "${COMPONENT}"
+
+DIST="${STAGE}/Distribution.xml"
+cat >"${DIST}" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>sinkd</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <choices-outline>
+    <line choice="default"/>
+  </choices-outline>
+  <choice id="default" title="sinkd">
+    <pkg-ref id="dev.ballast.sinkd"/>
+  </choice>
+  <pkg-ref id="dev.ballast.sinkd" version="${VERSION}" onConclusion="none">sinkd-component.pkg</pkg-ref>
+</installer-gui-script>
+EOF
+
+PKG="${OUT}/sinkd-${VERSION}-macos-arm64.pkg"
+rm -f "${PKG}"
+productbuild --distribution "${DIST}" --package-path "${STAGE}" "${PKG}"
+cp "${PKG}" "${OUT}/sinkd-macos-arm64.pkg"
+echo "Wrote ${PKG}"
+
+TAR_STAGE="${STAGE}/tar"
+mkdir -p "${TAR_STAGE}"
+cp "${SINKD_BIN}" "${TAR_STAGE}/sinkd"
+cp "${SINKD_SRV_BIN}" "${TAR_STAGE}/sinkd-srv"
+cp "${ROOT}/pkg/man/sinkd.1" "${ROOT}/pkg/man/sinkd-srv.1" "${TAR_STAGE}/"
+TAR="${OUT}/sinkd-${VERSION}-macos-arm64.tar.gz"
+rm -f "${TAR}"
+tar -C "${TAR_STAGE}" -czf "${TAR}" sinkd sinkd-srv sinkd.1 sinkd-srv.1
+echo "Wrote ${TAR}"

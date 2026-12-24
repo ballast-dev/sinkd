@@ -39,8 +39,17 @@ server:
 build:
     cargo build --workspace --release --locked --target {{host}}
 
+# Collect release artifacts and write SHA256SUMS.
+dist:
+    bash pkg/dist.sh
+
+# Create the GitHub release from dist/. You run this; CI does not.
+release:
+    bash pkg/release.sh
+
 clean:
     cargo clean --workspace
     rm -rf scenario/docker/bin
     rm -rf _site
     rm -rf target
+    rm -rf dist pkg/artifacts

@@ -1,0 +1,12 @@
+# Debian CLI packages: musl sinkd + sinkd-srv, then dpkg-deb.
+FROM rust:1.100-bookworm
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        musl-tools clang libclang-dev pkg-config dpkg-dev curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/') \
+    && curl -fsSL -o /usr/local/bin/bump \
+        "https://github.com/krakjn/bump/releases/download/v9.3.1/bump-linux-${arch}" \
+    && chmod 755 /usr/local/bin/bump \
+    && rustup target add "$(uname -m)-unknown-linux-musl"
+WORKDIR /src
