@@ -8,6 +8,8 @@ set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
+# just pkg recipes run with cwd=pkg/; bump.toml and LICENSE live at the repo root.
+cd "$ROOT"
 
 if ! command -v dpkg-deb >/dev/null 2>&1; then
   echo "dpkg-deb not found. Install dpkg-dev (e.g. apt install dpkg-dev)." >&2

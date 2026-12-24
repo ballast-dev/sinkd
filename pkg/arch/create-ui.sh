@@ -102,7 +102,7 @@ pkgrel=1
 pkgdesc="Desktop controller for the sinkd client"
 arch=('x86_64' 'aarch64')
 url="https://sinkd.ballast.dev"
-license=('GPL-3.0-or-later')
+license=('Apache-2.0')
 depends=(${DEPENDS} sinkd)
 makedepends=()
 options=('!lto' '!debug')
@@ -129,7 +129,7 @@ package() {
     install -Dm644 "$ROOT/sinkd-ui/assets/brand/\${size}.png" \\
       "\${pkgdir}/usr/share/icons/hicolor/\${size}x\${size}/apps/sinkd-ui.png"
   done
-  install -Dm644 "$ROOT/pkg/copyright" "\${pkgdir}/usr/share/licenses/\${pkgname}/copyright"
+  install -Dm644 "$ROOT/LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
 }
 EOF
 

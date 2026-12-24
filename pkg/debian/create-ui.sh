@@ -110,7 +110,7 @@ for size in 22 32 48 64 128 256 512; do
   install -m 644 "${ROOT}/sinkd-ui/assets/brand/${size}.png" \
     "${STAGE}/usr/share/icons/hicolor/${size}x${size}/apps/sinkd-ui.png"
 done
-install -m 644 "${ROOT}/pkg/copyright" "${STAGE}/usr/share/doc/sinkd-ui/copyright"
+install -m 644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/sinkd-ui/copyright"
 
 cat >"${STAGE}/DEBIAN/control" <<EOF
 Package: sinkd-ui
