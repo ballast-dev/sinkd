@@ -136,7 +136,8 @@ EOF
 (
   cd "${WORKDIR}"
   # Arch Linux ARM defaults to .pkg.tar.xz; releases and install.sh expect zst.
-  PKGDEST="${OUT}" PKGEXT='.pkg.tar.zst' makepkg -fs --cleanbuild --noconfirm
+  # sinkd is a local package, not in the Arch repos, so skip the install check.
+  PKGDEST="${OUT}" PKGEXT='.pkg.tar.zst' makepkg -fd --cleanbuild --noconfirm
 )
 
 shopt -s nullglob

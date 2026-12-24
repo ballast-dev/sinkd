@@ -56,6 +56,8 @@ depends() {
   add() {
     path=$1
     [[ -f "${path}" ]] || return 0
+    # Ubuntu usrmerge: ldd/ldconfig report /lib/..., dpkg owns /usr/lib/...
+    path=$(readlink -f "${path}")
     pkg=$(dpkg -S "${path}" 2>/dev/null | head -1 | cut -d: -f1 | cut -d, -f1 || true)
     [[ -z "${pkg}" ]] && return 0
     case " ${seen} " in
@@ -118,7 +120,7 @@ Version: ${VERSION}
 Architecture: ${DEB_ARCH}
 Maintainer: Tony <krakjn@gmail.com>
 Homepage: https://sinkd.ballast.dev
-Depends: ${DEPENDS}, sinkd
+Depends: ${DEPENDS:+${DEPENDS}, }sinkd
 Section: utils
 Priority: optional
 Description: Desktop controller for the sinkd client
