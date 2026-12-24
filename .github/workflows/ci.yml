@@ -64,16 +64,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Checkout first: it cleans the workspace, which would delete dist/.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Download Artifacts
         uses: actions/download-artifact@v7
         with:
           merge-multiple: true
           path: dist
-
-      # need history for release notes
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Create GitHub Release
         env:
