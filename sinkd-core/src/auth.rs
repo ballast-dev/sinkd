@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
 
@@ -129,13 +130,19 @@ pub fn load_peers(state: &Path) -> Result<HashMap<String, [u8; 32]>, String> {
     Ok(peers)
 }
 
+/// Pairing and revoke each load `peers`, change one entry and rewrite the file, from separate
+/// tasks. They take turns here, or two at once would each drop the other's change.
+static PEERS_TURN: Mutex<()> = Mutex::new(());
+
 pub fn save_peer(state: &Path, client_id: &str, secret: [u8; 32]) -> Result<(), String> {
+    let _turn = PEERS_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let mut peers = load_peers(state)?;
     peers.insert(client_id.to_string(), secret);
     write_peers(state, &peers)
 }
 
 pub fn remove_peer(state: &Path, client_id: &str) -> Result<(), String> {
+    let _turn = PEERS_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let mut peers = load_peers(state)?;
     peers.remove(client_id);
     write_peers(state, &peers)
@@ -149,7 +156,11 @@ fn write_peers(state: &Path, peers: &HashMap<String, [u8; 32]>) -> Result<(), St
         text.push_str(&hex_encode(secret));
         text.push('\n');
     }
-    write_mode(&peers_path(state), text.as_bytes(), 0o600)
+    // Renamed into place, so `load_peers` never reads a half-written file.
+    let path = peers_path(state);
+    let tmp = path.with_extension("tmp");
+    write_mode(&tmp, text.as_bytes(), 0o600)?;
+    fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Leaf certificate for the hub web UI, signed by the hub CA. Kept across restarts.
@@ -235,4 +246,60 @@ pub fn secrets_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= left ^ right;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod peers_file {
+    use std::sync::Barrier;
+
+    use super::{load_peers, remove_peer, save_peer};
+
+    #[test]
+    fn pairings_at_the_same_moment_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let start = Barrier::new(16);
+        std::thread::scope(|scope| {
+            for n in 0..16u8 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    save_peer(state, &format!("client-{n}"), [n; 32]).unwrap();
+                });
+            }
+        });
+        let peers = load_peers(state).unwrap();
+        assert_eq!(peers.len(), 16);
+        for n in 0..16u8 {
+            assert_eq!(peers[&format!("client-{n}")], [n; 32]);
+        }
+    }
+
+    #[test]
+    fn revoke_beside_a_pairing_keeps_both_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        for n in 0..8u8 {
+            save_peer(state, &format!("old-{n}"), [n; 32]).unwrap();
+        }
+        let start = Barrier::new(16);
+        std::thread::scope(|scope| {
+            for n in 0..8u8 {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    remove_peer(state, &format!("old-{n}")).unwrap();
+                });
+                scope.spawn(move || {
+                    start.wait();
+                    save_peer(state, &format!("new-{n}"), [n; 32]).unwrap();
+                });
+            }
+        });
+        let peers = load_peers(state).unwrap();
+        let mut ids: Vec<_> = peers.keys().cloned().collect();
+        ids.sort();
+        let want: Vec<_> = (0..8u8).map(|n| format!("new-{n}")).collect();
+        assert_eq!(ids, want);
+    }
 }
