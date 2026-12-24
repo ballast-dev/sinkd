@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y --no-install-recommends \
+
+# Docker runs this as root. GitHub-hosted runners are the unprivileged runner user.
+apt() {
+  if [[ $(id -u) -eq 0 ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get "$@"
+  else
+    sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"
+  fi
+}
+
+apt update -qq
+apt install -y --no-install-recommends \
     ca-certificates \
     clang \
     curl \
@@ -19,8 +28,12 @@ apt-get install -y --no-install-recommends \
     musl-tools \
     pkg-config
 
-rustup default 1.100.1 
+rustup default 1.100.1
 rustup target add "$(uname -m)-unknown-linux-musl"
 rustup component add clippy --toolchain 1.100.1
 
-rm -rf /var/lib/apt/lists/*
+if [[ $(id -u) -eq 0 ]]; then
+  rm -rf /var/lib/apt/lists/*
+else
+  sudo rm -rf /var/lib/apt/lists/*
+fi

@@ -33,13 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Host is Ubuntu on every matrix job. Arch package deps live in the container.
       - name: Setup Environment (deps)
-        if: matrix.package_type == 'debian'
         run: ./pkg/linux/get_deps_debian.sh
-
-      - name: Setup Environment
-        if: matrix.package_type == 'arch'
-        run: ./pkg/linux/get_deps_arch.sh
 
       - name: Setup Environment (tools)
         run: ./pkg/linux/get_tools.sh
@@ -50,9 +46,8 @@ jobs:
       - name: Test
         run: just test
 
-      # calls manifest build for top
       - name: Build ${{ matrix.package_type }} package
-        run: CI=true just pkg build ${{ matrix.package_type }}
+        run: just pkg build ${{ matrix.package_type }}
       
       - name: Upload ${{ matrix.package_type }} Artifacts
         uses: actions/upload-artifact@v7

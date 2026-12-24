@@ -3,7 +3,11 @@
 set -euo pipefail
 
 kind="${1:?kind}"
-ROOT=/src
+if [[ -f /src/Cargo.toml ]]; then
+  ROOT=/src
+else
+  ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+fi
 
 # makepkg refuses to run as root.
 pack_arch() {
@@ -45,10 +49,10 @@ case "${kind}" in
       echo "Wrote ${ROOT}/pkg/artifacts/sinkd-${ver}-linux-${tararch}.tar.gz"
     fi
     ;;
-  ui-debian | ui-arch)
+  debian-ui | arch-ui)
     export CARGO_TARGET_DIR="${ROOT}/target/pkg-${tararch}-gnu"
     cargo build --manifest-path "${ROOT}/Cargo.toml" -p sinkd-ui --release --locked --target "${gnu}"
-    if [[ "${kind}" == ui-debian ]]; then
+    if [[ "${kind}" == debian-ui ]]; then
       bash "${ROOT}/pkg/debian/create-ui.sh"
     else
       pack_arch bash "${ROOT}/pkg/arch/create-ui.sh"

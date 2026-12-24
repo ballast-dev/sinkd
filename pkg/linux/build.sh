@@ -19,16 +19,25 @@ need_docker() {
 
 image_for() {
   case "$1" in
-    debian | tar) echo sinkd-pkg-debian ;;
-    arch) echo sinkd-pkg-arch ;;
+    debian | debian-ui | tar) echo sinkd-pkg-debian ;;
+    arch | arch-ui) echo sinkd-pkg-arch ;;
     *) echo "unknown kind $1" >&2; exit 1 ;;
   esac
 }
 
 dockerfile_for() {
   case "$1" in
-    debian | tar) echo Dockerfile.debian ;;
-    arch) echo Dockerfile.arch ;;
+    debian | debian-ui | tar) echo Dockerfile.debian ;;
+    arch | arch-ui) echo Dockerfile.arch ;;
+    *) echo "unknown kind $1" >&2; exit 1 ;;
+  esac
+}
+
+native_platform() {
+  case "$(uname -m)" in
+    x86_64) echo linux/amd64 ;;
+    aarch64) echo linux/arm64 ;;
+    *) echo "unsupported machine $(uname -m)" >&2; exit 1 ;;
   esac
 }
 
@@ -67,17 +76,13 @@ run_docker() {
     bash /src/pkg/linux/inner.sh "${kind}"
 }
 
-if [[ ${CI} == true ]]; then
-  # CI calls setup scripts before this
+platform=$(native_platform)
+
+# GitHub Actions always sets CI=true. Arch still needs the container:
+# Ubuntu runners have no makepkg, and pack_arch expects the image's build user.
+if [[ ${CI:-} == true && "${kind}" != arch && "${kind}" != arch-ui ]]; then
   bash "${SCRIPT_DIR}/inner.sh" "${kind}"
 else
   need_docker
-  # bash "${script_dir}/get-reflect.sh"
-  # shortcut: the foreign linux arch uses qemu; both arches are required for the release set
-
-  run_docker "${kind}" "linux/amd64"
-
-  # for platform in linux/arm64 linux/amd64; do
-  #   run_docker "${kind}" "${platform}"
-  # done
+  run_docker "${kind}" "${platform}"
 fi
