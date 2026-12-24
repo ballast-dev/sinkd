@@ -2,7 +2,7 @@
 # Context is the repo root. libreflect comes from the release tarballs in tar/.
 #   docker build -f scenario/docker/Dockerfile.build --output scenario/docker/bin .
 FROM rust:1.100-bookworm AS build
-ARG REFLECT_VERSION=0.2.5
+ARG REFLECT_VERSION=0.3.0
 RUN apt-get update -qq \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         musl-tools clang libclang-dev pkg-config \
