@@ -3,7 +3,47 @@ mod docker 'scenario/docker'
 mod scenario
 
 _:
-    @just --list
+    @just --list --unsorted
+
+
+host := `rustc --print host-tuple`
+
+# run clippy
+lint TARGET=host:
+    cargo clippy --all-targets --all-features --workspace --exclude sinkd-ui --target {{TARGET}} -- -D warnings
+
+
+# build sinkd and sinkd-srv
+build TARGET=host:
+    cargo build --workspace --release --locked --target {{host}} -p sinkd -p sinkd-srv
+
+# build sinkd-ui
+build-ui TARGET=host:
+    cargo build --workspace --release --locked --target {{TARGET}} -p sinkd-ui
+
+clean:
+    cargo clean --workspace
+    rm -rf scenario/docker/bin
+    rm -rf _site
+    rm -rf target
+    rm -rf dist pkg/artifacts
+
+test TARGET=host:
+    cargo test --workspace --exclude sinkd-ui --target {{TARGET}}
+
+test-ui TARGET=host:
+    cargo test --workspace --target {{TARGET}} -p sinkd-ui
+
+run-client:
+    cargo run -p sinkd --target {{host}} -- --server localhost --anchor .
+
+run-server:
+    cargo run -p sinkd-srv --target {{host}} -- --sync-root ~/sinkd-data
+
+# Collect Linux release artifacts and write SHA256SUMS.
+dist:
+    bash pkg/dist.sh
+
 
 version:
     # currently versioned together, plan to break this out
@@ -23,33 +63,3 @@ bump PART:
     treeish="${TREEISH:-$(git rev-parse --short HEAD^)}"
     bump {{PART}} --if-changed-from "$treeish" bump.toml
     just version
-
-host := `rustc --print host-tuple`
-
-lint:
-    cargo clippy --all-targets --all-features --workspace --exclude sinkd-ui --target {{host}} -- -D warnings
-
-client HOST:
-    cargo run -p sinkd --target {{host}} -- --server {{HOST}} --anchor .
-
-server:
-    cargo run -p sinkd-srv --target {{host}} -- --sync-root ~/sinkd-data
-
-# Host bins, including the desktop window. Overrides the musl default in .cargo/config.toml.
-build:
-    cargo build --workspace --release --locked --target {{host}}
-
-# Collect release artifacts and write SHA256SUMS.
-dist:
-    bash pkg/dist.sh
-
-# Create the GitHub release from dist/. You run this; CI does not.
-release:
-    bash pkg/release.sh
-
-clean:
-    cargo clean --workspace
-    rm -rf scenario/docker/bin
-    rm -rf _site
-    rm -rf target
-    rm -rf dist pkg/artifacts

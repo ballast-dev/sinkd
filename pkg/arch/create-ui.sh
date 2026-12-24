@@ -135,11 +135,12 @@ EOF
 
 (
   cd "${WORKDIR}"
-  PKGDEST="${OUT}" makepkg -fs --cleanbuild --noconfirm
+  # Arch Linux ARM defaults to .pkg.tar.xz; releases and install.sh expect zst.
+  PKGDEST="${OUT}" PKGEXT='.pkg.tar.zst' makepkg -fs --cleanbuild --noconfirm
 )
 
 shopt -s nullglob
-found=("${OUT}"/*.pkg.tar.zst)
+found=("${OUT}"/sinkd-ui-"${VERSION}"-*-"$(uname -m)".pkg.tar.zst)
 if [[ ${#found[@]} -eq 0 ]]; then
   echo "makepkg wrote no package into ${OUT}" >&2
   exit 1

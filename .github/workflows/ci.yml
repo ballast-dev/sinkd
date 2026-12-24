@@ -20,237 +20,64 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            platform: linux-x86_64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            platform: linux-arm64
-          # Mac CI is off. Release artifacts are built on the Mac host.
-          # - os: macos-15
-          #   target: aarch64-apple-darwin
-          #   platform: macos-arm64
-          ## GitHub charges an arm and a leg for this
-          # - os: macos-15-intel
-          #   target: x86_64-apple-darwin
-          #   platform: macos-x86_64
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+        package_type:
+          - debian
+          - debian-ui
+          - arch
+          - arch-ui
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: krakjn/bump@v9
 
-      - name: Linux packages
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            musl-tools clang libclang-dev pkg-config dpkg-dev
+      - name: Setup Environment (deps)
+        if: matrix.package_type == 'debian'
+        run: sudo ./pkg/linux/get_deps_debian.sh
 
-      # bindgen needs libclang. The Xcode toolchain has it; Homebrew llvm is not required.
-      - name: macOS libclang
-        if: runner.os == 'macOS'
-        run: echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+      - name: Setup Environment
+        if: matrix.package_type == 'arch'
+        run: sudo ./pkg/linux/get_deps_arch.sh
 
-      - name: libreflect
-        run: curl -fsSL https://reflect.ballast.dev/install.sh | sh
+      - name: Setup Environment (tools)
+        run: sudo ./pkg/linux/get_tools.sh
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: clippy (lint)
+        run: just lint "$(uname -m)-unknown-linux-musl"
+
+      - name: Test
+        run: just test
+
+      # calls manifest build for top
+      - name: Build ${{ matrix.package_type }} package
+        run: CI=true just pkg build ${{ matrix.package_type }}
+      
+      - name: Upload ${{ matrix.package_type }} Artifacts
+        uses: actions/upload-artifact@v7
         with:
-          targets: ${{ matrix.target }}
-          components: clippy
+          name: ${{ matrix.package_type }}-${{ matrix.os }}
+          path: pkg/artifacts/*
+          if-no-files-found: error
 
-      # .cargo/config.toml defaults to x86_64 musl, so every cargo command passes --target.
-      # Build the bins first so the scenario test does not spawn a nested cargo.
-      - name: clippy
-        run: cargo clippy --all-targets --workspace --exclude sinkd-ui --target ${{ matrix.target }} -- -D warnings
-
-      - name: build bins for scenario
-        run: cargo build -p sinkd -p sinkd-srv --target ${{ matrix.target }}
-
-      - name: test
-        run: cargo test --workspace --exclude sinkd-ui --target ${{ matrix.target }}
-
-      - name: build
-        run: cargo build -p sinkd -p sinkd-srv --release --locked --target ${{ matrix.target }}
-
-      # Release packaging is local. CI keeps the compile check.
-      # - name: package
-      #   shell: bash
-      #   run: |
-      #     set -euo pipefail
-      #     mkdir -p dist
-      #     bin="target/${{ matrix.target }}/release"
-      #     stage=$(mktemp -d)
-      #     cp "$bin/sinkd" "$bin/sinkd-srv" pkg/man/sinkd.1 pkg/man/sinkd-srv.1 "$stage/"
-      #     ver=$(bump print)
-      #     ver=${ver#v}
-      #     tar -C "$stage" -czf "dist/sinkd-${ver}-${{ matrix.platform }}.tar.gz" sinkd sinkd-srv sinkd.1 sinkd-srv.1
-      #     rm -rf "$stage"
-      #     if [[ "$(uname -s)" == Linux ]]; then
-      #       bash pkg/debian/create.sh
-      #       cp pkg/artifacts/*.deb dist/
-      #     fi
-      #
-      # - uses: actions/upload-artifact@v7
-      #   with:
-      #     name: ${{ matrix.platform }}
-      #     path: dist/*
-      #     if-no-files-found: error
-
-  ui:
-    if: github.event_name != 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          # Mac CI is off. Release artifacts are built on the Mac host.
-          # - os: macos-15
-          #   target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Linux GUI libs
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            clang libclang-dev pkg-config \
-            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-dev libx11-xcb-dev libxcursor-dev libvulkan-dev
-      - name: macOS libclang
-        if: runner.os == 'macOS'
-        run: echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
-      - name: libreflect
-        run: curl -fsSL https://reflect.ballast.dev/install.sh | sh
-      - uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          targets: ${{ matrix.target }}
-          components: clippy
-      - name: clippy ui
-        run: cargo clippy -p sinkd-ui --all-targets --target ${{ matrix.target }} -- -D warnings
-      - name: test ui
-        run: cargo test -p sinkd-ui --target ${{ matrix.target }}
-      - name: build ui
-        run: cargo build -p sinkd-ui --release --locked --target ${{ matrix.target }}
-
-  # Automatic GitHub releases are off. Tag, build on the Mac, then `just release`.
-  # release:
-  #   if: startsWith(github.ref, 'refs/tags/')
-  #   needs: build
-  #   runs-on: ubuntu-24.04
-  #   permissions:
-  #     contents: write
-  #   steps:
-  #     - uses: actions/checkout@v7
-  #       with:
-  #         fetch-depth: 0
-  #
-  #     - uses: actions/download-artifact@v8
-  #       with:
-  #         path: dist
-  #         merge-multiple: true
-  #
-  #     - name: checksums and release
-  #       env:
-  #         GH_TOKEN: ${{ github.token }}
-  #       run: |
-  #         set -euo pipefail
-  #         cd dist
-  #         sha256sum -- * > SHA256SUMS
-  #         gh release create "$GITHUB_REF_NAME" --generate-notes -- *
-
-  # Tag pushes used to wrap the binaries this workflow just built.
-  # A manual run wraps an existing GitHub release, so 0.5.0 needs no new tag.
-  image:
-    # needs: build
-    if: github.event_name == 'workflow_dispatch'
-    # if: |
-    #   always() &&
-    #   (needs.build.result == 'success' || needs.build.result == 'skipped') &&
-    #   (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
-      packages: write
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - name: Download Artifacts
+        uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+          path: dist
 
-      - id: meta
-        run: echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-        # run: |
-        #   if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-        #     echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-        #   else
-        #     echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-        #   fi
-
-      # - uses: actions/download-artifact@v8
-      #   if: startsWith(github.ref, 'refs/tags/')
-      #   with:
-      #     path: dist
-      #     merge-multiple: true
-
-      # - name: stage binaries from this build
-      #   if: startsWith(github.ref, 'refs/tags/')
-      #   env:
-      #     TAG: ${{ github.ref_name }}
-      #   run: |
-      #     set -euo pipefail
-      #     mkdir -p pkg/docker/out
-      #     ver=${TAG#v}
-      #     x64="dist/sinkd-${ver}-linux-x86_64.tar.gz"
-      #     arm="dist/sinkd-${ver}-linux-arm64.tar.gz"
-      #     # Releases before the versioned name still ship sinkd-<os>-<arch>.tar.gz.
-      #     [[ -f "$x64" ]] || x64=dist/sinkd-linux-x86_64.tar.gz
-      #     [[ -f "$arm" ]] || arm=dist/sinkd-linux-arm64.tar.gz
-      #     tar -xzf "$x64" -C pkg/docker/out sinkd-srv
-      #     mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.amd64
-      #     tar -xzf "$arm" -C pkg/docker/out sinkd-srv
-      #     mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.arm64
-      #     chmod 755 pkg/docker/out/sinkd-srv.*
-
-      - name: stage binaries from the release
+      - name: Create GitHub Release
         env:
-          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p pkg/docker/out
-          ver=${TAG#v}
-          base="https://github.com/ballast-dev/sinkd/releases/download/${TAG}"
-          curl -fsSL -o /tmp/x64.tgz "${base}/sinkd-${ver}-linux-x86_64.tar.gz" \
-            || curl -fsSL -o /tmp/x64.tgz "${base}/sinkd-linux-x86_64.tar.gz"
-          curl -fsSL -o /tmp/arm.tgz "${base}/sinkd-${ver}-linux-arm64.tar.gz" \
-            || curl -fsSL -o /tmp/arm.tgz "${base}/sinkd-linux-arm64.tar.gz"
-          tar -xzf /tmp/x64.tgz -C pkg/docker/out sinkd-srv
-          mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.amd64
-          tar -xzf /tmp/arm.tgz -C pkg/docker/out sinkd-srv
-          mv pkg/docker/out/sinkd-srv pkg/docker/out/sinkd-srv.arm64
-          chmod 755 pkg/docker/out/sinkd-srv.*
-
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: pkg/docker/out
-          file: pkg/docker/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ghcr.io/krakjn/sinkd:${{ steps.meta.outputs.tag }}
-
-      # GITHUB_TOKEN can push the image. Making the package public often needs the owner.
-      - name: make the package public
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api --method PATCH /user/packages/container/sinkd -f visibility=public \
-            || echo "package stayed private; set ghcr.io/krakjn/sinkd to public in GitHub package settings"
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *

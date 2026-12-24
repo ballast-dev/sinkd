@@ -4,8 +4,6 @@ set -euo pipefail
 
 kind="${1:?kind}"
 ROOT=/src
-export REFLECT_VERSION="${REFLECT_VERSION:-0.3.0}"
-bash "${ROOT}/pkg/linux/install-reflect.sh" "${ROOT}"
 
 # makepkg refuses to run as root.
 pack_arch() {
@@ -15,7 +13,6 @@ pack_arch() {
     RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}" \
     CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}" \
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" \
-    REFLECT_VERSION="${REFLECT_VERSION}" \
     "$@"
 }
 

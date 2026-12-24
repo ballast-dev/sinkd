@@ -1,0 +1,8 @@
+FROM rust:1.100.1-slim-bookworm
+
+COPY --chmod=755 get_deps_debian.sh /usr/local/bin/get_deps_debian.sh
+RUN bash /usr/local/bin/get_deps_debian.sh
+COPY --chmod=755 get_tools.sh /usr/local/bin/get_tools.sh
+RUN bash /usr/local/bin/get_tools.sh
+
+WORKDIR /src

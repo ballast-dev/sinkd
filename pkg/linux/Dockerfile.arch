@@ -1,0 +1,11 @@
+# Arch CLI packages: musl sinkd + sinkd-srv, then makepkg.
+FROM archlinux:base-devel
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin
+
+COPY --chmod=755 get_deps_arch.sh /usr/local/bin/get_deps_arch.sh
+RUN bash /usr/local/bin/get_deps_arch.sh
+COPY --chmod=755 get_tools.sh /usr/local/bin/get_tools.sh
+RUN bash /usr/local/bin/get_tools.sh
+
+WORKDIR /src

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Collect release files into dist/ and write SHA256SUMS.
+# Collect Linux release files into dist/ and write SHA256SUMS.
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -17,11 +17,8 @@ need=(
   "sinkd-ui_${VERSION}_arm64.deb"
   "sinkd-ui-${VERSION}-1-x86_64.pkg.tar.zst"
   "sinkd-ui-${VERSION}-1-aarch64.pkg.tar.zst"
-  "sinkd-${VERSION}-macos-arm64.pkg"
-  "sinkd-macos-arm64.pkg"
   "sinkd-${VERSION}-linux-x86_64.tar.gz"
   "sinkd-${VERSION}-linux-arm64.tar.gz"
-  "sinkd-${VERSION}-macos-arm64.tar.gz"
 )
 
 missing=0

@@ -91,11 +91,14 @@ EOF
 
 (
   cd "${WORKDIR}"
-  makepkg -fs --cleanbuild --noconfirm
+  # Arch Linux ARM defaults to .pkg.tar.xz; releases and install.sh expect zst.
+  PKGDEST="${OUT}" PKGEXT='.pkg.tar.zst' makepkg -fs --cleanbuild --noconfirm
 )
 
 shopt -s nullglob
-for f in "${WORKDIR}"/*.pkg.tar.zst; do
-  mv -f "${f}" "${OUT}/"
-  echo "Wrote ${OUT}/$(basename "${f}")"
-done
+found=("${OUT}"/sinkd-"${VERSION}"-*-"${CARCH:-$(uname -m)}".pkg.tar.zst)
+if [[ ${#found[@]} -eq 0 ]]; then
+  echo "makepkg wrote no package into ${OUT}" >&2
+  exit 1
+fi
+printf 'Wrote %s\n' "${found[@]}"

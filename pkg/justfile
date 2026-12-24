@@ -6,38 +6,48 @@ target_dir := env_var_or_default("CARGO_TARGET_DIR", source_directory() / "../ta
 
 # Release binaries the Linux packages wrap. .cargo/config.toml selects musl.
 bins:
-    cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd -p sinkd-srv --release --locked
+    cargo build --manifest-path ../Cargo.toml -p sinkd -p sinkd-srv --release --locked
 
 # Host sinkd-ui for the desktop packages.
 ui-bins:
-    cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd-ui --release --locked --target {{host}}
+    cargo build --manifest-path ../Cargo.toml -p sinkd-ui --release --locked --target {{host}}
 
-# Arch package (.pkg.tar.zst) into pkg/artifacts/. Both Linux arches on Darwin.
-arch:
-    bash {{source_directory()}}/linux/build.sh arch
+# Arch package (.pkg.tar.zst) into pkg/artifacts/. Both Linux arches.
+arch UI='false':
+    #!/bin/bash
+    if [[ "{{UI}}" == true ]]; then
+        bash linux/build.sh arch-ui
+    else
+        bash linux/build.sh arch
+    fi
 
-# Debian package (.deb) into pkg/artifacts/. Both Linux arches on Darwin.
-debian:
-    bash {{source_directory()}}/linux/build.sh debian
+# Debian package (.deb) into pkg/artifacts/. Both Linux arches. Also writes CLI tarballs.
+debian UI='false':
+    #!/bin/bash
+    if [[ "{{UI}}" == true ]]; then
+        bash linux/build.sh debian-ui
+    else
+        bash linux/build.sh debian
+    fi
 
-# Arch desktop package into pkg/artifacts/.
-ui-arch:
-    bash {{source_directory()}}/linux/build.sh ui-arch
-
-# Debian desktop package into pkg/artifacts/.
-ui-debian:
-    bash {{source_directory()}}/linux/build.sh ui-debian
-
-# Linux CLI tarballs. Darwin debian already writes them.
+# Linux CLI tarballs. debian already writes them.
 tar:
-    bash {{source_directory()}}/linux/build.sh tar
+    bash linux/build.sh tar
+
+# build [debian|arch|debian-ui|arch-ui|tar]
+[arg('KIND', pattern='debian|arch|debian-ui|arch-ui|tar')]
+build KIND='debian':
+    bash linux/build.sh {{KIND}}
 
 # Ad-hoc signed Mac installer with sinkd.app and the CLIs.
 macos:
-    cargo build --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd -p sinkd-srv -p sinkd-ui --release --locked --target {{host}}
+    cargo build --manifest-path ../Cargo.toml -p sinkd -p sinkd-srv -p sinkd-ui --release --locked --target {{host}}
     SINKD_BIN="{{target_dir}}/{{host}}/release/sinkd" \
     SINKD_SRV_BIN="{{target_dir}}/{{host}}/release/sinkd-srv" \
     SINKD_UI_BIN="{{target_dir}}/{{host}}/release/sinkd-ui" \
-    bash {{source_directory()}}/macos/create.sh
+    bash macos/create.sh
 
-build: debian arch ui-debian ui-arch macos
+# Create the GitHub release from the Linux artifacts on the current tag.
+[arg('OS', pattern='linux|macos')]
+release OS='linux':
+    bash release.sh {{OS}}
