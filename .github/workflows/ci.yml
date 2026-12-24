@@ -3,6 +3,7 @@ name: ci
 on:
   pull_request:
   push:
+    branches: ["main"]
     tags: ["*"]
   workflow_dispatch:
     inputs:
@@ -34,14 +35,14 @@ jobs:
 
       - name: Setup Environment (deps)
         if: matrix.package_type == 'debian'
-        run: sudo ./pkg/linux/get_deps_debian.sh
+        run: ./pkg/linux/get_deps_debian.sh
 
       - name: Setup Environment
         if: matrix.package_type == 'arch'
-        run: sudo ./pkg/linux/get_deps_arch.sh
+        run: ./pkg/linux/get_deps_arch.sh
 
       - name: Setup Environment (tools)
-        run: sudo ./pkg/linux/get_tools.sh
+        run: ./pkg/linux/get_tools.sh
 
       - name: clippy (lint)
         run: just lint "$(uname -m)-unknown-linux-musl"
