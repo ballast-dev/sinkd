@@ -70,6 +70,11 @@ jobs:
           merge-multiple: true
           path: dist
 
+      # need history for release notes
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
