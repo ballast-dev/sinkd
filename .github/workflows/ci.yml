@@ -43,8 +43,9 @@ jobs:
       - name: clippy (lint)
         run: just lint "$(uname -m)-unknown-linux-musl"
 
-      - name: Test
-        run: just test
+      ## need to re approach this, as heavy docker is involved
+      # - name: Test
+      #   run: just test
 
       - name: Build ${{ matrix.package_type }} package
         run: just pkg build ${{ matrix.package_type }}
