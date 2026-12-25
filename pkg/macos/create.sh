@@ -10,6 +10,10 @@ ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 OUT="${ROOT}/pkg/artifacts"
 mkdir -p "${OUT}"
 
+if [[ "$(uname -s)" == Darwin ]]; then
+  python3 "${ROOT}/sinkd-ui/assets/brand/build-macos-icon.py"
+fi
+
 if command -v bump >/dev/null 2>&1; then
   VERSION=$(bump print "${ROOT}/bump.toml")
   VERSION=${VERSION#v}

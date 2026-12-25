@@ -39,6 +39,10 @@ tar:
 build KIND='debian':
     bash linux/build.sh {{KIND}}
 
+# Mac bundle icon (sinkd.icns + mac-256.png) from decent-gray-bg.png.
+macos-icon:
+    python3 ../sinkd-ui/assets/brand/build-macos-icon.py
+
 # Ad-hoc signed Mac installer with sinkd.app and the CLIs.
 macos:
     cargo build --manifest-path ../Cargo.toml -p sinkd -p sinkd-srv -p sinkd-ui --release --locked --target {{host}}

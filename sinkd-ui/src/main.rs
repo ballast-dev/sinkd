@@ -56,7 +56,7 @@ fn window_settings() -> window::Settings {
         min_size: Some(iced::Size::new(760.0, 480.0)),
         exit_on_close_request: false,
         icon: window::icon::from_file_data(
-            include_bytes!("../assets/brand/256.png"),
+            include_bytes!("../assets/brand/mac-256.png"),
             Some(image::ImageFormat::Png),
         )
         .ok(),
