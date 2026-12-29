@@ -2119,6 +2119,11 @@ impl App {
         if !right.is_empty() {
             line = line.push(text(right).size(12).color(style::FAINT));
         }
+        line = line.push(
+            text(concat!("sinkd-ui ", env!("CARGO_PKG_VERSION")))
+                .size(12)
+                .color(style::FAINT),
+        );
         container(line)
             .height(28)
             .padding([0, 12])

@@ -1,6 +1,6 @@
 services:
   sinkd:
-    image: ghcr.io/krakjn/sinkd:latest
+    image: ghcr.io/ballast-dev/sinkd:0.7.0
     restart: unless-stopped
     ports:
       - "7447:7447"
