@@ -43,9 +43,8 @@ jobs:
       - name: clippy (lint)
         run: just lint "$(uname -m)-unknown-linux-musl"
 
-      ## need to re approach this, as heavy docker is involved
-      # - name: Test
-      #   run: just test
+      - name: Test
+        run: just test "$(uname -m)-unknown-linux-musl"
 
       - name: Build ${{ matrix.package_type }} package
         run: just pkg build ${{ matrix.package_type }}
@@ -57,9 +56,21 @@ jobs:
           path: pkg/artifacts/*
           if-no-files-found: error
 
+  scenario:
+    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Environment (deps)
+        run: ./pkg/linux/get_deps_debian.sh
+      - name: Setup Environment (tools)
+        run: ./pkg/linux/get_tools.sh
+      - name: Docker suite
+        run: just scenario docker
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, scenario]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

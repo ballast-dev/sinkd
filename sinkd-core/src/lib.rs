@@ -44,7 +44,6 @@ pub struct Watch {
     pub path: PathBuf,
     /// Path as typed in config or on the command line, before canonicalize.
     pub typed: String,
-    pub share: bool,
     pub ignore: Vec<String>,
 }
 
@@ -125,7 +124,6 @@ pub struct ServerOverrides {
 pub struct ClientOverrides {
     pub server: Option<String>,
     pub anchors: Vec<PathBuf>,
-    pub shares: Vec<PathBuf>,
     pub zenoh_port: Option<u16>,
     pub pair_port: Option<u16>,
     pub state_dir: Option<PathBuf>,
@@ -185,7 +183,10 @@ pub fn load_client(
             "no server set; pass --server, set it in client.toml, or run `sinkd pair <host>`"
                 .to_string()
         })?;
-    let watches = if over.anchors.is_empty() && over.shares.is_empty() {
+    if file.shares.as_ref().is_some_and(|shares| !shares.is_empty()) {
+        log::warn!("shares in client.toml are ignored; per-user shares come later");
+    }
+    let watches = if over.anchors.is_empty() {
         file_watches
     } else {
         let mut out = Vec::new();
@@ -196,31 +197,12 @@ pub fn load_client(
                 out.push(Watch {
                     typed: path.to_string_lossy().into_owned(),
                     path,
-                    share: false,
-                    ignore: Vec::new(),
-                });
-            }
-        }
-        for path in over.shares {
-            if let Some(watch) = file_watches
-                .iter()
-                .find(|w| w.share && paths_match(&w.path, &path))
-            {
-                out.push(watch.clone());
-            } else {
-                out.push(Watch {
-                    typed: path.to_string_lossy().into_owned(),
-                    path,
-                    share: true,
                     ignore: Vec::new(),
                 });
             }
         }
         out
     };
-    if watches.is_empty() {
-        return Err("no anchors; pass --anchor or set anchors in client.toml".into());
-    }
     Ok(ClientSettings {
         server,
         state_dir: state,
@@ -242,16 +224,7 @@ fn watches_from_file(file: &ClientFile) -> Vec<Watch> {
         out.push(Watch {
             path: expand(&path),
             typed: path,
-            share: false,
             ignore,
-        });
-    }
-    for path in file.shares.clone().unwrap_or_default() {
-        out.push(Watch {
-            typed: path.clone(),
-            path: expand(&path),
-            share: true,
-            ignore: Vec::new(),
         });
     }
     out
@@ -260,7 +233,7 @@ fn watches_from_file(file: &ClientFile) -> Vec<Watch> {
 fn watch_for_path(file_watches: &[Watch], path: &Path) -> Option<Watch> {
     file_watches
         .iter()
-        .find(|watch| !watch.share && paths_match(&watch.path, path))
+        .find(|watch| paths_match(&watch.path, path))
         .cloned()
 }
 

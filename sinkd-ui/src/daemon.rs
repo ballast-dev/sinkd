@@ -106,7 +106,7 @@ pub fn start_hub(sync_root: &str) -> Result<(), String> {
 }
 
 /// Pair this machine with a hub on localhost. The hub writes the current code to its state dir.
-pub fn pair_local() -> Result<(), String> {
+pub fn pair_local(user: Option<String>, password: Option<String>) -> Result<(), String> {
     let mut code = None;
     for _ in 0..40 {
         if let Some(found) = hub_code() {
@@ -116,14 +116,49 @@ pub fn pair_local() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(150));
     }
     let code = code.ok_or("hub did not publish a pair code")?;
-    pair_host("127.0.0.1", Some(code), None)
+    pair_host(
+        "127.0.0.1",
+        Some(code),
+        None,
+        user,
+        password,
+        local_fingerprint(),
+    )
 }
 
-pub fn pair_host(host: &str, code: Option<String>, pair_port: Option<u16>) -> Result<(), String> {
+pub fn pair_host(
+    host: &str,
+    code: Option<String>,
+    pair_port: Option<u16>,
+    user: Option<String>,
+    password: Option<String>,
+    fingerprint: Option<String>,
+) -> Result<(), String> {
     let port = pair_port.unwrap_or(7449);
+    let fingerprint = fingerprint
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| sinkd_client::pair_link_fingerprint(host))
+        .or_else(local_fingerprint);
     let (host, port, code) = parse_pair_target(host, port, code)?;
-    runtime::block_on(sinkd_client::pair(&state_dir("sinkd"), &host, port, code))?;
+    runtime::block_on(sinkd_client::pair_with(
+        &state_dir("sinkd"),
+        &host,
+        port,
+        sinkd_client::PairRequest {
+            code,
+            user,
+            password,
+            fingerprint,
+        },
+    ))?;
     Ok(())
+}
+
+fn local_fingerprint() -> Option<String> {
+    std::fs::read_to_string(state_dir("sinkd-srv").join("fingerprint"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
 }
 
 fn hub_running() -> bool {

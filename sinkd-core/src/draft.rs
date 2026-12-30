@@ -12,7 +12,6 @@ pub struct ClientDraft {
     pub zenoh_port: Option<u16>,
     pub pair_port: Option<u16>,
     pub anchors: Vec<AnchorDraft>,
-    pub shares: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -74,7 +73,11 @@ pub fn parse_client_draft(text: &str) -> Result<ClientDraft, String> {
         zenoh_port: file.zenoh_port,
         pair_port: file.pair_port,
         anchors,
-        shares: file.shares.unwrap_or_default(),
+    })
+    .inspect(|_draft| {
+        if file.shares.as_ref().is_some_and(|shares| !shares.is_empty()) {
+            log::warn!("shares in client.toml are ignored; per-user shares come later");
+        }
     })
 }
 
@@ -101,12 +104,6 @@ pub fn render_client_draft(draft: &ClientDraft) -> Result<String, String> {
                 .collect(),
         })
         .collect();
-    let shares: Vec<String> = draft
-        .shares
-        .iter()
-        .map(|share| share.trim().to_string())
-        .filter(|share| !share.is_empty())
-        .collect();
     let file = File {
         server: empty_none(&draft.server),
         zenoh_port: draft.zenoh_port,
@@ -116,11 +113,7 @@ pub fn render_client_draft(draft: &ClientDraft) -> Result<String, String> {
         } else {
             Some(anchors)
         },
-        shares: if shares.is_empty() {
-            None
-        } else {
-            Some(shares)
-        },
+        shares: None,
     };
     toml::to_string_pretty(&file).map_err(|e| e.to_string())
 }
@@ -146,7 +139,6 @@ mod tests {
         .unwrap();
         assert_eq!(draft.server, "hub");
         assert_eq!(draft.anchors[0].path, "/data");
-        assert_eq!(draft.shares, ["/shared"]);
         let again = parse_client_draft(&render_client_draft(&draft).unwrap()).unwrap();
         assert_eq!(again.anchors[0].path, "/data");
         let table = parse_client_draft("[[anchors]]\npath = \"/notes\"\nexcludes = [\"old/\"]\n").unwrap();

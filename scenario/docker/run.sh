@@ -76,8 +76,9 @@ wait_log alice "watching"
 wait_log bob "watching"
 
 echo "pair: wrong code is rejected"
-if compose run --rm --no-deps --entrypoint sinkd alice \
-    --state-dir /tmp/bad pair server --code 000000 --pair-port 7449; then
+fp=$(compose exec -T server cat /var/lib/sinkd-srv/fingerprint | tr -d '\n')
+if compose run --rm --no-deps -e SINKD_PASSWORD=password1 --entrypoint sinkd alice \
+    --state-dir /tmp/bad pair server --code 000000 --pair-port 7449 --user tony --fingerprint "$fp"; then
     echo "wrong pair code was accepted" >&2
     exit 1
 fi
@@ -148,10 +149,12 @@ docker cp /tmp/sinkd-bob-c.txt "$(compose ps -q bob):/home/tony/sync/c.txt"
 rm -f /tmp/sinkd-bob-c.txt
 compose unpause bob
 # Bob was paused, so the write is seen by the 30s rescan, not the watcher.
-wait_has bob c.txt /home/tony/sync alice-wins 100
+# Bob's edit is newer, so it stays and Alice's copy is saved.
+wait_has bob c.txt /home/tony/sync bob-local 100
+wait_has server c.txt /data bob-local 100
 found=0
 for _ in $(seq 1 100); do
-    if compose exec -T bob sh -c 'find /var/lib/sinkd/conflicts -type f 2>/dev/null | grep -q sinkd-conflict'; then
+    if compose exec -T bob sh -c 'find /root/sinkd/_conflicts_ /home/tony/sinkd/_conflicts_ -type f 2>/dev/null | grep -q sinkd-conflict'; then
         found=1
         break
     fi
@@ -185,11 +188,6 @@ rm -f /tmp/sinkd-admin.cookie
 compose exec -T alice sh -c 'echo after2 > /home/tony/sync/restart.txt'
 wait_has server restart.txt /data after2
 
-echo "share"
-compose exec -T alice sh -c 'echo shared > /srv/share/s.txt'
-wait_has bob s.txt /srv/share shared
-wait_has server s.txt /data shared
-
 echo "ignore push"
 compose exec -T alice sh -c 'printf "build/\n!build/keep/\n" > /home/tony/sync/.gitignore'
 wait_has server .gitignore /data 'build/'
@@ -211,29 +209,18 @@ compose exec -T bob grep -q bob /home/tony/sync/build/bob.txt
 assert_absent server bob.txt /data
 
 echo "hub concurrency"
-compose exec -T alice sh -c 'printf "sync_skip/\n" >> /home/tony/sync/.gitignore && printf "share_skip/\n" > /srv/share/.gitignore'
+compose exec -T alice sh -c 'printf "sync_skip/\n" >> /home/tony/sync/.gitignore'
 wait_has server .gitignore /data 'sync_skip/'
-wait_has server .gitignore /data 'share_skip/'
-wait_has bob .gitignore /srv/share 'share_skip/'
 wait_has bob .gitignore /home/tony/sync 'sync_skip/'
-# Two anchors with different rules land on the hub at once. Each writer owns one anchor so neither is behind.
-burst='mkdir -p $D/sync_skip $D/share_skip
+burst='mkdir -p /home/tony/sync/sync_skip
 for i in 1 2 3 4 5; do
-  echo h > $D/$HIDE/$N-hidden-$i.txt
-  echo s > $D/$SEND/$N-sent-$i.txt
+  echo h > /home/tony/sync/sync_skip/sync-hidden-$i.txt
+  echo s > /home/tony/sync/sync-sent-$i.txt
 done'
-compose exec -T -e D=/home/tony/sync -e N=sync -e HIDE=sync_skip -e SEND=share_skip alice sh -c "$burst" &
-compose exec -T -e D=/srv/share -e N=share -e HIDE=share_skip -e SEND=sync_skip bob sh -c "$burst" &
-wait
-for n in sync share; do
-    for i in 1 2 3 4 5; do
-        wait_has server "$n-sent-$i.txt" /data s
-    done
-done
-for n in sync share; do
-    for i in 1 2 3 4 5; do
-        assert_absent server "$n-hidden-$i.txt" /data
-    done
+compose exec -T alice sh -c "$burst"
+for i in 1 2 3 4 5; do
+    wait_has server "sync-sent-$i.txt" /data s
+    assert_absent server "sync-hidden-$i.txt" /data
 done
 
 if compose exec -T alice sh -c 'command -v reflect >/dev/null'; then

@@ -80,6 +80,21 @@ pub fn page(app: &App) -> Element<'_, Message> {
                             .padding([8, 10])
                             .size(14)
                             .style(style::input),
+                        text_input("Username", &app.pair_user)
+                            .on_input(Message::PairUser)
+                            .padding([8, 10])
+                            .size(14)
+                            .style(style::input),
+                        text_input("Password", &app.pair_password)
+                            .on_input(Message::PairPassword)
+                            .padding([8, 10])
+                            .size(14)
+                            .style(style::input),
+                        text_input("Hub fingerprint", &app.pair_fingerprint)
+                            .on_input(Message::PairFingerprint)
+                            .padding([8, 10])
+                            .size(14)
+                            .style(style::input),
                     ]
                     .spacing(6),
                 );
@@ -97,8 +112,10 @@ pub fn page(app: &App) -> Element<'_, Message> {
                 .spacing(6),
             );
         }
-        let ready =
-            !app.busy && !folder.is_empty() && (app.setup_hub == Some(true) || client_ready(app));
+        let ready = !app.busy
+            && !folder.is_empty()
+            && app.pair_password.trim().len() >= 8
+            && (app.setup_hub == Some(true) || client_ready(app));
         col = col.push(
             button(text(if app.busy { "Working..." } else { "Continue" }).size(14))
                 .padding([10, 18])
@@ -124,5 +141,7 @@ pub fn page(app: &App) -> Element<'_, Message> {
 }
 
 fn client_ready(app: &App) -> bool {
-    !app.draft.server.trim().is_empty() && app.code.trim().len() >= 6
+    !app.draft.server.trim().is_empty()
+        && app.code.trim().len() >= 6
+        && app.pair_password.trim().len() >= 8
 }

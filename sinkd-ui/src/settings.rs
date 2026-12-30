@@ -46,14 +46,12 @@ fn settings_body(app: &App) -> Element<'_, Message> {
         .push(daemon(app))
         .push(keyboard(app))
         .push(pairing(app))
-        .push(anchors(app))
-        .push(shares(app));
+        .push(anchors(app));
 
     let body = crate::pane::scroll(container(col).padding([16, 12]).center_x(Length::Fill));
     let mut page = column![body];
     if app.draft != app.saved
         || !app.new_anchor.trim().is_empty()
-        || !app.new_share.trim().is_empty()
     {
         page = page
             .push(rule::horizontal(1).style(style::divider))
@@ -67,7 +65,7 @@ fn stop_card(app: &App) -> Element<'_, Message> {
         return Space::new().into();
     };
     let mut names = column![].spacing(2);
-    for (path, _) in stopped.iter().take(4) {
+    for path in stopped.iter().take(4) {
         names = names.push(text(path).size(13).color(style::MUTED));
     }
     if stopped.len() > 4 {
@@ -188,15 +186,17 @@ fn pairing(app: &App) -> Element<'_, Message> {
     section(
         "Pairing",
         "Paste a sinkd:// link from the hub, or type the code. Uses the server and pair port above.",
-        row![
+        column![
             input("Code from the hub", &app.code, Message::Code).on_submit(Message::Pair),
+            input("Username", &app.pair_user, Message::PairUser),
+            input("Password", &app.pair_password, Message::PairPassword),
+            input("Hub fingerprint", &app.pair_fingerprint, Message::PairFingerprint),
             button(text("Pair").size(14))
                 .padding([8, 18])
                 .style(style::primary)
                 .on_press_maybe(ready.then_some(Message::Pair)),
         ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        .spacing(10),
     )
 }
 
@@ -257,36 +257,6 @@ fn anchors(app: &App) -> Element<'_, Message> {
     section(
         "Anchors",
         "Folders on this machine that sinkd syncs to the hub. Stop syncing leaves the files on this machine. Ignore takes comma-separated patterns; start one with ! to keep it.",
-        list,
-    )
-}
-
-fn shares(app: &App) -> Element<'_, Message> {
-    let mut list = column![].spacing(8);
-    if app.draft.shares.is_empty() {
-        list = list.push(text("No shares yet.").size(13).color(style::FAINT));
-    }
-    for (index, share) in app.draft.shares.iter().enumerate() {
-        list = list.push(
-            row![
-                icon(Icon::Share, 16.0, style::ACCENT),
-                input("~/Shared", share, move |value| Message::Share(index, value)),
-                remove(Message::RemoveShare(index)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        );
-    }
-    list = list.push(adder(
-        "Add a shared folder",
-        &app.new_share,
-        Message::NewShare,
-        Message::AddShare,
-        Message::PickShare,
-    ));
-    section(
-        "Shares",
-        "Shared folders that sinkd syncs alongside your anchors. Stop syncing leaves the files on this machine.",
         list,
     )
 }

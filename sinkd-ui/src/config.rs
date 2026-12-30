@@ -22,7 +22,6 @@ pub struct Draft {
     pub zenoh_port: String,
     pub pair_port: String,
     pub anchors: Vec<AnchorDraft>,
-    pub shares: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +102,6 @@ fn from_core(draft: ClientDraft) -> Draft {
                 ignore: anchor.ignore.join(", "),
             })
             .collect(),
-        shares: draft.shares,
     }
 }
 
@@ -120,7 +118,6 @@ fn to_core(draft: &Draft) -> Result<ClientDraft, String> {
                 ignore: split_ignore(&anchor.ignore),
             })
             .collect(),
-        shares: draft.shares.clone(),
     })
 }
 
@@ -157,7 +154,6 @@ mod tests {
         );
         assert_eq!(draft.server, "hub");
         assert_eq!(draft.anchors[0].path, "/data");
-        assert_eq!(draft.shares, ["/shared"]);
         let again = from_core(
             parse_client_draft(&render_client_draft(&to_core(&draft).unwrap()).unwrap()).unwrap(),
         );

@@ -29,8 +29,6 @@ struct Cli {
     server: Option<String>,
     #[arg(long, global = true)]
     anchor: Vec<PathBuf>,
-    #[arg(long, global = true)]
-    share: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -49,6 +47,18 @@ enum Cmd {
         #[arg(long)]
         fingerprint: Option<String>,
     },
+    /// Folders on this device and on the hub.
+    Ls,
+    /// Start syncing a folder on this device.
+    Add {
+        path: PathBuf,
+    },
+    /// Stop syncing a folder on this device. `--hub` also deletes the hub copy.
+    Rm {
+        path: PathBuf,
+        #[arg(long)]
+        hub: bool,
+    },
     Stop,
     Reload,
     Pause,
@@ -66,9 +76,7 @@ enum Cmd {
 }
 
 fn unpaired(err: &str) -> bool {
-    err.starts_with("no server set")
-        || err.contains("not paired yet")
-        || err.starts_with("no anchors")
+    err.starts_with("no server set") || err.contains("not paired yet")
 }
 
 // true to try again, false when the operator hits Ctrl-C.
@@ -112,6 +120,13 @@ fn main() -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        Some(Cmd::Ls) => sinkd_client::list_folders(cli.config.as_deref(), &state),
+        Some(Cmd::Add { path }) => {
+            sinkd_client::add_folder(cli.config.as_deref(), &state, &runtime, &path)
+        }
+        Some(Cmd::Rm { path, hub }) => {
+            sinkd_client::remove_folder(cli.config.as_deref(), &state, &runtime, &path, hub)
+        }
         Some(Cmd::Stop) => stop_running(&runtime),
         Some(Cmd::Reload) => reload_running(&runtime),
         Some(Cmd::Pause) => pause_running(&runtime),
@@ -140,11 +155,6 @@ fn main() -> ExitCode {
                 .iter()
                 .map(|p| expand(&p.to_string_lossy()))
                 .collect();
-            let shares: Vec<_> = cli
-                .share
-                .iter()
-                .map(|p| expand(&p.to_string_lossy()))
-                .collect();
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             rt.block_on(async {
                 loop {
@@ -153,7 +163,6 @@ fn main() -> ExitCode {
                         ClientOverrides {
                             server: cli.server.clone(),
                             anchors: anchors.clone(),
-                            shares: shares.clone(),
                             state_dir: Some(state.clone()),
                             runtime_dir: Some(runtime.clone()),
                             ..ClientOverrides::default()

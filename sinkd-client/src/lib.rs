@@ -1,7 +1,10 @@
 //! Watches anchors, asks the server for a token, and runs libreflect on a TCP socket.
 
+mod folders;
 pub mod hub;
 mod status;
+
+pub use folders::{add_folder, ensure_default_anchor, list_folders, remove_folder};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +33,20 @@ pub use hub::{HubClient, Listing};
 pub use sinkd_core::{load_client, ClientOverrides};
 pub use sinkd_proto::{AnchorInfo, EntryInfo};
 pub use sinkd_reflect::Cancel;
+
+/// Fingerprint carried by a `sinkd://` link, if the hub put one there.
+#[must_use]
+pub fn pair_link_fingerprint(input: &str) -> Option<String> {
+    let query = input.trim().strip_prefix("sinkd://")?.split_once('?')?.1;
+    for part in query.split('&') {
+        if let Some(value) = part.strip_prefix("fp=") {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
 
 /// `sinkd://host:7449?code=123456` or a plain host. An explicit `code` wins over the query.
 pub fn parse_pair_target(
@@ -163,6 +180,7 @@ pub async fn pair_with(
     sinkd_core::atomic_write(&state.join("id"), format!("{}\n", client_id.trim()).as_bytes())?;
     sinkd_core::atomic_write(&state.join("user"), format!("{}\n", user.trim()).as_bytes())?;
     save_client_bundle(state, server_id.trim(), host, &ca, &cert, &key, &secret)?;
+    ensure_default_anchor(None)?;
     log::info!("paired with {host} ({})", server_id.trim());
     Ok(())
 }
@@ -358,7 +376,7 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let watches = prepare(&settings.watches, &settings.config_file)?;
+    let mut watches = prepare(&settings.watches, &settings.config_file)?;
     for watch in &watches {
         debouncer
             .watch(&watch.path, RecursiveMode::Recursive)
@@ -457,7 +475,39 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
             _ = tokio::signal::ctrl_c() => { let _ = stop_tx.send(true); }
             _ = terminate.recv() => { let _ = stop_tx.send(true); }
             _ = reload_rx.recv() => {
-                log::info!("reload is not wired to a new config yet; restart to pick up anchors");
+                match load_client(Some(&settings.config_file), ClientOverrides {
+                    server: Some(settings.server.clone()),
+                    state_dir: Some(settings.state_dir.clone()),
+                    runtime_dir: Some(settings.runtime_dir.clone()),
+                    zenoh_port: Some(settings.zenoh_port),
+                    pair_port: Some(settings.pair_port),
+                    ..ClientOverrides::default()
+                })
+                .and_then(|next| prepare(&next.watches, &next.config_file))
+                {
+                    Ok(next) => {
+                        for watch in &next {
+                            if !watches.iter().any(|old| old.path == watch.path) {
+                                if let Err(e) = debouncer.watch(&watch.path, RecursiveMode::Recursive) {
+                                    log::warn!("{}: {e}", watch.path.display());
+                                } else {
+                                    log::info!("watching {}", watch.path.display());
+                                }
+                            }
+                        }
+                        watches = next;
+                        if let Err(e) = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches).await {
+                            log::warn!("watch list: {e}");
+                        }
+                        for watch in &watches {
+                            if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, watch, true, &applying, &live, &paused).await {
+                                live.fail(&key_of(watch), &e);
+                                log::warn!("{}: {e}", watch.path.display());
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!("reload: {e}"),
+                }
             }
             Some(path) = rx.recv() => {
                 if let Some(watch) = watch_for(&watches, &path) {
@@ -484,7 +534,7 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     continue;
                 }
                 if let Some(watch) = watches.iter().find(|w| {
-                    anchor_key(&paired_user(), &w.typed, false) == event.anchor_key
+                    anchor_key(&paired_user(), &w.typed) == event.anchor_key
                 }) {
                     let watch = watch.clone();
                     let result = sync_anchor(
@@ -557,7 +607,7 @@ fn paired_user() -> String {
 static PAIRED_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn key_of(watch: &Watch) -> String {
-    anchor_key(&paired_user(), &watch.typed, false)
+    anchor_key(&paired_user(), &watch.typed)
 }
 
 async fn sync_anchor(
@@ -1092,7 +1142,6 @@ fn prepare(watches: &[Watch], config: &Path) -> Result<Vec<Watch>, String> {
         out.push(Watch {
             path,
             typed: watch.typed.clone(),
-            share: watch.share,
             ignore: watch.ignore.clone(),
         });
     }

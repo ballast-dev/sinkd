@@ -33,6 +33,7 @@ services:
     image: sinkd-scenario
     environment:
       USER: tony
+      SINKD_PASSWORD: password1
     hostname: alice
     depends_on:
       - server
@@ -40,11 +41,13 @@ services:
       - alice-sync:/home/tony/sync
       - alice-share:/srv/share
       - alice-state:/var/lib/sinkd
+      - srv-state:/hub-state:ro
 
   bob:
     image: sinkd-scenario
     environment:
       USER: tony
+      SINKD_PASSWORD: password1
     hostname: bob
     depends_on:
       - server
@@ -52,12 +55,14 @@ services:
       - bob-sync:/home/tony/sync
       - bob-share:/srv/share
       - bob-state:/var/lib/sinkd
+      - srv-state:/hub-state:ro
 
   carol:
     profiles: ["carol"]
     image: sinkd-scenario
     environment:
       USER: tony
+      SINKD_PASSWORD: password1
     hostname: carol
     depends_on:
       - server
@@ -65,6 +70,7 @@ services:
       - carol-sync:/home/tony/sync
       - carol-share:/srv/share
       - carol-state:/var/lib/sinkd
+      - srv-state:/hub-state:ro
 
 volumes:
   srv-data:

@@ -159,8 +159,10 @@ struct App {
     /// What is on disk, to tell whether the form has unsaved edits.
     saved: Draft,
     new_anchor: String,
-    new_share: String,
     code: String,
+    pair_user: String,
+    pair_password: String,
+    pair_fingerprint: String,
     notice: Option<Notice>,
     running: bool,
     paused: bool,
@@ -189,7 +191,7 @@ struct App {
     select_first: bool,
     confirm: Option<Vec<Victim>>,
     /// Folders Save is about to stop syncing. `None` when that confirm is closed.
-    stop_ask: Option<Vec<(String, bool)>>,
+    stop_ask: Option<Vec<String>>,
     cursor: Point,
     window: iced::Size,
     middle_view: (f32, f32),
@@ -230,13 +232,10 @@ enum Message {
     AddAnchor,
     PickAnchor,
     AnchorChosen(Option<std::path::PathBuf>),
-    Share(usize, String),
-    RemoveShare(usize),
-    NewShare(String),
-    AddShare,
-    PickShare,
-    ShareChosen(Option<std::path::PathBuf>),
     Code(String),
+    PairUser(String),
+    PairPassword(String),
+    PairFingerprint(String),
     Save,
     KeepHubCopy,
     DeleteHubCopy,
@@ -311,8 +310,10 @@ impl App {
             saved: draft.clone(),
             draft,
             new_anchor: String::new(),
-            new_share: String::new(),
             code: String::new(),
+            pair_user: String::new(),
+            pair_password: String::new(),
+            pair_fingerprint: String::new(),
             notice: None,
             running: false,
             paused: false,
@@ -532,52 +533,20 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Share(index, value) => {
-                if let Some(share) = self.draft.shares.get_mut(index) {
-                    *share = value;
-                }
-                Task::none()
-            }
-            Message::RemoveShare(index) => {
-                if index < self.draft.shares.len() {
-                    self.draft.shares.remove(index);
-                }
-                Task::none()
-            }
-            Message::NewShare(value) => {
-                self.new_share = value;
-                Task::none()
-            }
-            Message::AddShare => {
-                let path = self.new_share.trim().to_string();
-                if !path.is_empty() {
-                    self.draft.shares.push(path);
-                    self.new_share.clear();
-                }
-                Task::none()
-            }
-            Message::PickShare => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Shared folder")
-                        .pick_folder()
-                        .await
-                        .map(|handle| handle.path().to_path_buf())
-                },
-                Message::ShareChosen,
-            ),
-            Message::ShareChosen(path) => {
-                if let Some(path) = path {
-                    let path = path.to_string_lossy().into_owned();
-                    if !self.draft.shares.iter().any(|share| share == &path) {
-                        self.draft.shares.push(path);
-                    }
-                    self.new_share.clear();
-                }
-                Task::none()
-            }
             Message::Code(value) => {
                 self.code = value;
+                Task::none()
+            }
+            Message::PairUser(value) => {
+                self.pair_user = value;
+                Task::none()
+            }
+            Message::PairPassword(value) => {
+                self.pair_password = value;
+                Task::none()
+            }
+            Message::PairFingerprint(value) => {
+                self.pair_fingerprint = value;
                 Task::none()
             }
             Message::Save => self.save(),
@@ -1777,17 +1746,6 @@ impl App {
             });
         }
         self.new_anchor.clear();
-        let share = self.new_share.trim().to_string();
-        if !share.is_empty()
-            && !self
-                .draft
-                .shares
-                .iter()
-                .any(|existing| same_folder(existing, &share))
-        {
-            self.draft.shares.push(share);
-        }
-        self.new_share.clear();
     }
 
     fn show_window(&mut self, pair: bool) -> Task<Message> {
@@ -1831,6 +1789,13 @@ impl App {
         let host = self.draft.server.trim().to_string();
         let code = self.code.trim().to_string();
         let port = self.draft.pair_port.trim().to_string();
+        let user = empty_none(&self.pair_user);
+        let password = empty_none(&self.pair_password);
+        let fingerprint = empty_none(&self.pair_fingerprint);
+        if password.is_none() {
+            self.note("Password is required to pair", true);
+            return Task::none();
+        }
         let manager = self.manager;
         Task::perform(
             async move {
@@ -1840,7 +1805,7 @@ impl App {
                         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
                         .join("sinkd-data");
                     daemon::start_hub(&root.to_string_lossy())?;
-                    daemon::pair_local()?;
+                    daemon::pair_local(user, password)?;
                 } else {
                     let pair_port = if port.is_empty() {
                         None
@@ -1850,7 +1815,7 @@ impl App {
                                 .map_err(|_| format!("port {port} is not a number"))?,
                         )
                     };
-                    daemon::pair_host(&host, Some(code), pair_port)?;
+                    daemon::pair_host(&host, Some(code), pair_port, user, password, fingerprint)?;
                 }
                 service::set(manager, true)?;
                 Ok(if hub {
@@ -1881,11 +1846,18 @@ impl App {
             return Task::none();
         }
         let port = self.draft.pair_port.trim().to_string();
+        let user = empty_none(&self.pair_user);
+        let password = empty_none(&self.pair_password);
+        let fingerprint = empty_none(&self.pair_fingerprint);
+        if password.is_none() {
+            self.note("Password is required to pair", true);
+            return Task::none();
+        }
         self.busy = true;
         Task::perform(
             async move {
                 if let Some(link) = link {
-                    daemon::pair_host(&link, None, None)
+                    daemon::pair_host(&link, None, None, user, password, fingerprint)
                 } else {
                     let pair_port = if port.is_empty() {
                         None
@@ -1895,7 +1867,7 @@ impl App {
                                 .map_err(|_| format!("port {port} is not a number"))?,
                         )
                     };
-                    daemon::pair_host(&host, Some(code), pair_port)
+                    daemon::pair_host(&host, Some(code), pair_port, user, password, fingerprint)
                 }
             },
             |result| Message::Done(result.map(|_| "Paired with the hub".into())),
@@ -2168,39 +2140,39 @@ fn fetch(draft: Draft, anchors: bool, key: Option<String>, dir: String) -> Resul
     Ok(Fetched { anchors, dir })
 }
 
+fn empty_none(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
 fn same_folder(left: &str, right: &str) -> bool {
     sinkd_core::expand(left) == sinkd_core::expand(right)
 }
 
-fn stopped_folders(saved: &Draft, draft: &Draft) -> Vec<(String, bool)> {
+fn stopped_folders(saved: &Draft, draft: &Draft) -> Vec<String> {
     let mut kept = BTreeSet::new();
     for anchor in &draft.anchors {
-        kept.insert((sinkd_core::expand(&anchor.path), false));
-    }
-    for share in &draft.shares {
-        kept.insert((sinkd_core::expand(share), true));
+        kept.insert(sinkd_core::expand(&anchor.path));
     }
     let mut stopped = Vec::new();
     for anchor in &saved.anchors {
         let path = sinkd_core::expand(&anchor.path);
-        if !kept.contains(&(path, false)) {
-            stopped.push((anchor.path.clone(), false));
-        }
-    }
-    for share in &saved.shares {
-        let path = sinkd_core::expand(share);
-        if !kept.contains(&(path, true)) {
-            stopped.push((share.clone(), true));
+        if !kept.contains(&path) {
+            stopped.push(anchor.path.clone());
         }
     }
     stopped
 }
 
-fn drop_stopped(stopped: &[(String, bool)], delete: bool) -> Result<(), String> {
+fn drop_stopped(stopped: &[String], delete: bool) -> Result<(), String> {
     let state = sinkd_core::state_dir("sinkd");
     runtime::block_on(async {
         let client = sinkd_client::HubClient::open(None, &state, None).await?;
-        for (path, _share) in stopped {
+        for path in stopped {
             client.drop_anchor(path.clone(), delete).await?;
         }
         client.close().await
@@ -2255,7 +2227,6 @@ mod tests {
                 path: "/Users/tony/Desktop".into(),
                 ignore: String::new(),
             }],
-            shares: vec!["/Users/tony/Shared".into()],
             ..Draft::default()
         };
         let draft = Draft {
@@ -2267,10 +2238,7 @@ mod tests {
         };
         assert_eq!(
             stopped_folders(&saved, &draft),
-            [
-                ("/Users/tony/Desktop".into(), false),
-                ("/Users/tony/Shared".into(), true)
-            ]
+            ["/Users/tony/Desktop".to_string()]
         );
     }
 }

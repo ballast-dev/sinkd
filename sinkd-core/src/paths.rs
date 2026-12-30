@@ -108,7 +108,7 @@ pub fn hub_name(typed: &str) -> String {
 }
 
 #[must_use]
-pub fn anchor_key(user: &str, typed: &str, _share: bool) -> String {
+pub fn anchor_key(user: &str, typed: &str) -> String {
     format!("{}/{}", sanitize(user), hub_name(typed))
 }
 

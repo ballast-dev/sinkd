@@ -30,16 +30,13 @@ pub struct HubDir {
     pub entries: Vec<HubEntry>,
 }
 
-/// Saved anchors and shares, keyed by the expanded local path.
+/// Saved anchors, keyed by the expanded local path.
 pub fn client_roots(draft: &Draft) -> Vec<HubAnchor> {
-    let mut out = Vec::new();
-    for anchor in &draft.anchors {
-        out.push(local_root(&anchor.path, false));
-    }
-    for share in &draft.shares {
-        out.push(local_root(share, true));
-    }
-    out
+    draft
+        .anchors
+        .iter()
+        .map(|anchor| local_root(&anchor.path, false))
+        .collect()
 }
 
 pub fn client_ignore(draft: &Draft, key: &str) -> Vec<String> {

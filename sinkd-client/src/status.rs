@@ -165,7 +165,6 @@ mod tests {
         let watch = Watch {
             path: PathBuf::from("/data/notes"),
             typed: "/data/notes".into(),
-            share: false,
             ignore: Vec::new(),
         };
         let (live, rx) = Live::open(std::slice::from_ref(&watch));

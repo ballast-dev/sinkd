@@ -8,6 +8,9 @@ sinkd-srv \- sinkd hub. Stores the files and stays in the foreground.
 .B sinkd-srv stop
 .br
 .B sinkd-srv reload
+.br
+.B sinkd-srv passwd
+.I user
 .SH DESCRIPTION
 .B sinkd-srv
 is the hub. It stores every synced file under
@@ -70,15 +73,19 @@ behind a reverse proxy.
 Ask the running hub to exit.
 .TP
 .B reload
-Reload the peer list from state.
+Reload the device list from state.
+.TP
+.BI passwd " user"
+Set that user's password. Reads
+.B SINKD_PASSWORD
+or a line from stdin.
 .SH FILES
 .TP
 .I ~/.config/sinkd/server.toml
 Optional bind address, ports, and sync root. Flags override the file.
 .TP
 .I ~/sinkd-data/
-The store. A personal tree lives under a directory for that user. A share lives under
-.IR share/ .
+The store. A personal tree lives under a directory for that user.
 .TP
 .I ~/.local/state/sinkd-srv/
 Hub keys and peer state.

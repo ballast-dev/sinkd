@@ -527,7 +527,7 @@ async fn grant(
             Err(message) => return Reply::Failed { message },
         }
     };
-    let key = anchor_key(&user, name, false);
+    let key = anchor_key(&user, name);
     if let Err(e) = ensure_anchor(hub, &key, path, &user, false).await {
         return Reply::Failed { message: e };
     }
@@ -712,7 +712,7 @@ async fn tree(hub: &SharedHub, request: &Request, name: &str, path: &str) -> Rep
             Err(message) => return Reply::Failed { message },
         }
     };
-    let key = anchor_key(&user, name, false);
+    let key = anchor_key(&user, name);
     if let Err(message) = ensure_anchor(hub, &key, path, &user, false).await {
         return Reply::Failed { message };
     }
@@ -1034,7 +1034,7 @@ async fn set_watch(
     };
     let keys = anchors
         .iter()
-        .map(|anchor| anchor_key(&user, &anchor.name, false))
+        .map(|anchor| anchor_key(&user, &anchor.name))
         .collect();
     locked.watches.insert(
         request.client_id.clone(),
@@ -1060,7 +1060,7 @@ async fn drop_watch(
         Ok(user) => user,
         Err(message) => return Reply::Failed { message },
     };
-    let key = anchor_key(&user, name, false);
+    let key = anchor_key(&user, name);
     if let Some(device) = locked.watches.get_mut(&request.client_id) {
         device.keys.retain(|watched| watched != &key);
     }

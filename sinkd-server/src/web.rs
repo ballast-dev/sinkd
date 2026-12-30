@@ -531,7 +531,12 @@ async fn arm_pair(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Val
     } else {
         host
     };
-    let uri = format!("sinkd://{host}:{}?code={code}", web.pair_port);
+    let fingerprint = std::fs::read_to_string(web.state_dir.join("fingerprint")).unwrap_or_default();
+    let uri = format!(
+        "sinkd://{host}:{}?code={code}&fp={}",
+        web.pair_port,
+        fingerprint.trim()
+    );
     let svg = qr_svg(&uri)?;
     Ok(Json(json!({ "code": code, "uri": uri, "svg": svg })))
 }
