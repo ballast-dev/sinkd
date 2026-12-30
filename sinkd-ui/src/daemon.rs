@@ -35,6 +35,7 @@ pub struct Status {
     pub paused: bool,
     pub error: bool,
     pub syncing: bool,
+    pub conflicts: usize,
 }
 
 /// One JSON line from a current `sinkd`. Older builds answer `unknown` and this returns `None`.
@@ -56,6 +57,10 @@ pub fn status() -> Option<Status> {
         syncing: value
             .get("transfer")
             .is_some_and(|transfer| !transfer.is_null()),
+        conflicts: value
+            .get("conflicts")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize,
     })
 }
 

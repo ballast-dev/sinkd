@@ -167,6 +167,8 @@ struct App {
     running: bool,
     paused: bool,
     syncing: bool,
+    seen_conflicts: usize,
+    conflicts_ready: bool,
     window_id: Option<window::Id>,
     tray: Option<tray::Handle>,
     manager: service::Manager,
@@ -228,6 +230,7 @@ enum Message {
     AnchorIgnore(usize, String),
     RemoveAnchor(usize),
     OpenAnchor(usize),
+    OpenConflicts,
     NewAnchor(String),
     AddAnchor,
     PickAnchor,
@@ -318,6 +321,8 @@ impl App {
             running: false,
             paused: false,
             syncing: false,
+            seen_conflicts: 0,
+            conflicts_ready: false,
             window_id: None,
             tray: tray::install(),
             manager: service::detect(),
@@ -390,6 +395,13 @@ impl App {
                     self.running = true;
                     self.paused = status.paused;
                     self.syncing = status.syncing;
+                    if self.conflicts_ready && status.conflicts > self.seen_conflicts {
+                        let added = status.conflicts - self.seen_conflicts;
+                        notify_conflicts(added);
+                        self.note(format!("{added} saved in ~/sinkd/_conflicts_/"), false);
+                    }
+                    self.seen_conflicts = status.conflicts;
+                    self.conflicts_ready = true;
                     if let Some(tray) = &self.tray {
                         tray.set(tray_mode(&status), status.paused);
                     }
@@ -494,6 +506,11 @@ impl App {
                     return Task::none();
                 };
                 open(path)
+            }
+            Message::OpenConflicts => {
+                let path = sinkd_core::expand("~/sinkd/_conflicts_");
+                let _ = std::fs::create_dir_all(&path);
+                open(path.to_string_lossy().into_owned())
             }
             Message::NewAnchor(value) => {
                 self.new_anchor = value;
@@ -2129,15 +2146,81 @@ fn open(path: String) -> Task<Message> {
 }
 
 fn fetch(draft: Draft, anchors: bool, key: Option<String>, dir: String) -> Result<Fetched, String> {
-    let anchors = anchors.then(|| client_roots(&draft));
+    let anchors = anchors.then(|| folder_roots(&draft));
     let dir = match key {
         None => None,
-        Some(key) => {
+        Some(key) if Path::new(&key).is_absolute() => {
             let extra = client_ignore(&draft, &key);
             Some(client_dir(Path::new(&key), &dir, &extra)?)
         }
+        Some(key) => Some(hub_dir(&key, &dir)?),
     };
     Ok(Fetched { anchors, dir })
+}
+
+fn folder_roots(draft: &Draft) -> Vec<HubAnchor> {
+    let mut roots = client_roots(draft);
+    let state = sinkd_core::state_dir("sinkd");
+    let Ok(remote) = runtime::block_on(sinkd_client::anchors(None, &state, None)) else {
+        return roots;
+    };
+    for anchor in remote {
+        let local = draft
+            .anchors
+            .iter()
+            .any(|saved| sinkd_core::hub_name(&saved.path) == sinkd_core::hub_name(&anchor.path));
+        if local {
+            continue;
+        }
+        let expanded = sinkd_core::expand(&anchor.path);
+        let path = expanded.to_string_lossy().into_owned();
+        let key = if expanded.is_dir() {
+            path.clone()
+        } else {
+            anchor.key
+        };
+        roots.push(HubAnchor {
+            key,
+            path,
+            user: anchor.user,
+            share: false,
+            head: anchor.head,
+        });
+    }
+    roots
+}
+
+fn hub_dir(anchor_key: &str, dir: &str) -> Result<HubDir, String> {
+    let state = sinkd_core::state_dir("sinkd");
+    let listing = runtime::block_on(sinkd_client::list(None, &state, None, anchor_key, dir))?;
+    Ok(HubDir {
+        head: listing.head,
+        entries: listing
+            .entries
+            .into_iter()
+            .map(|entry| HubEntry {
+                dir: entry.dir,
+                name: entry.name,
+                size: entry.size,
+                mtime: entry.mtime,
+            })
+            .collect(),
+    })
+}
+
+fn notify_conflicts(added: usize) {
+    let body = format!("{added} saved in ~/sinkd/_conflicts_/");
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            &format!("display notification \"{body}\" with title \"sinkd\""),
+        ])
+        .status();
+    #[cfg(not(target_os = "macos"))]
+    let _ = std::process::Command::new("notify-send")
+        .args(["sinkd", &body])
+        .status();
 }
 
 fn empty_none(text: &str) -> Option<String> {

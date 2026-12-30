@@ -918,12 +918,7 @@ fn stash(root: &Path, aside: &Path, rel: &str) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&src, &dest).or_else(|_| {
-        std::fs::copy(&src, &dest)
-            .map(|_| ())
-            .and_then(|()| std::fs::remove_file(&src))
-            .map_err(|e| e.to_string())
-    })
+    move_file(&src, &dest)
 }
 
 fn restore(root: &Path, aside: &Path, rel: &str) -> Result<(), String> {
@@ -942,7 +937,24 @@ fn restore(root: &Path, aside: &Path, rel: &str) -> Result<(), String> {
     if dest.exists() {
         std::fs::remove_file(&dest).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&src, &dest).map_err(|e| e.to_string())
+    move_file(&src, &dest)
+}
+
+/// Rename when both paths share a filesystem. Docker volumes often do not.
+fn move_file(src: &Path, dest: &Path) -> Result<(), String> {
+    if std::fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dest).map_err(|e| e.to_string())?;
+    if let Ok(meta) = std::fs::metadata(src) {
+        if let Ok(mtime) = meta.modified() {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(dest)
+                .and_then(|file| file.set_modified(mtime));
+        }
+    }
+    std::fs::remove_file(src).map_err(|e| e.to_string())
 }
 
 fn save_conflict(root: &Path, rel: &str) -> Result<(), String> {

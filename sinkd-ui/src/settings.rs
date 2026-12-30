@@ -46,13 +46,12 @@ fn settings_body(app: &App) -> Element<'_, Message> {
         .push(daemon(app))
         .push(keyboard(app))
         .push(pairing(app))
-        .push(anchors(app));
+        .push(anchors(app))
+        .push(conflicts());
 
     let body = crate::pane::scroll(container(col).padding([16, 12]).center_x(Length::Fill));
     let mut page = column![body];
-    if app.draft != app.saved
-        || !app.new_anchor.trim().is_empty()
-    {
+    if app.draft != app.saved || !app.new_anchor.trim().is_empty() {
         page = page
             .push(rule::horizontal(1).style(style::divider))
             .push(save_bar(app));
@@ -258,6 +257,17 @@ fn anchors(app: &App) -> Element<'_, Message> {
         "Anchors",
         "Folders on this machine that sinkd syncs to the hub. Stop syncing leaves the files on this machine. Ignore takes comma-separated patterns; start one with ! to keep it.",
         list,
+    )
+}
+
+fn conflicts() -> Element<'static, Message> {
+    section(
+        "Saved conflicts",
+        "When the same file changed on two devices, the older copy is kept here.",
+        button(text("Open ~/sinkd/_conflicts_").size(14))
+            .padding([8, 14])
+            .style(style::ghost)
+            .on_press(Message::OpenConflicts),
     )
 }
 

@@ -30,6 +30,7 @@ struct DaemonStatus {
     paused: bool,
     anchors: Vec<AnchorStatus>,
     transfer: Option<TransferStatus>,
+    conflicts: usize,
 }
 
 pub struct Live {
@@ -52,6 +53,7 @@ impl Live {
                 })
                 .collect(),
             transfer: None,
+            conflicts: count_conflicts(),
         };
         let text = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
         let (tx, rx) = watch::channel(text);
@@ -65,9 +67,10 @@ impl Live {
     }
 
     fn publish(&self) {
-        let Ok(state) = self.state.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
+        state.conflicts = count_conflicts();
         if let Ok(text) = serde_json::to_string(&*state) {
             let _ = self.tx.send(text);
         }
@@ -141,6 +144,26 @@ impl Live {
         drop(state);
         self.publish();
     }
+}
+
+fn count_conflicts() -> usize {
+    let root = sinkd_core::expand("~/sinkd/_conflicts_");
+    let mut n = 0;
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 fn unix_now() -> i64 {

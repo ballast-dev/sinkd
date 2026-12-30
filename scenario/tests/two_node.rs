@@ -406,8 +406,8 @@ impl Hub {
         let pair_log = self.root.path().join(format!("{name}-pair.log"));
         let out = fs::File::create(&pair_log).unwrap();
         let home_s = home.to_string_lossy().into_owned();
-        let fingerprint = fs::read_to_string(self.root.path().join("srv-state/fingerprint"))
-            .unwrap_or_default();
+        let fingerprint =
+            fs::read_to_string(self.root.path().join("srv-state/fingerprint")).unwrap_or_default();
         let status = Command::new(&self.cli)
             .args([
                 "--state-dir",
@@ -605,12 +605,16 @@ fn tilde_notes_match_across_homes() {
     desktop.start();
     laptop.start();
     write(&desktop.home.join("notes/from-desktop.txt"), "desktop\n");
-    hub.wait("laptop did not get the desktop file", &[&desktop, &laptop], || {
-        fs::read_to_string(laptop.home.join("notes/from-desktop.txt"))
-            .ok()
-            .as_deref()
-            == Some("desktop\n")
-    });
+    hub.wait(
+        "laptop did not get the desktop file",
+        &[&desktop, &laptop],
+        || {
+            fs::read_to_string(laptop.home.join("notes/from-desktop.txt"))
+                .ok()
+                .as_deref()
+                == Some("desktop\n")
+        },
+    );
 }
 
 #[test]
@@ -916,10 +920,7 @@ fn admin_lists_previews_and_deletes_hub_copy() {
         let client = sinkd_client::HubClient::open(Some(&config), &state, Some("127.0.0.1".into()))
             .await
             .unwrap();
-        client
-            .drop_anchor(name.clone(), false)
-            .await
-            .unwrap();
+        client.drop_anchor(name.clone(), false).await.unwrap();
         let _ = client.close().await;
     });
     let gone = http(
@@ -936,6 +937,120 @@ fn admin_lists_previews_and_deletes_hub_copy() {
     assert_eq!(logout.status, 200, "{}", logout.text());
     let denied = http(hub.web, "GET", "/api/dashboard", Some(&cookie), None);
     assert_eq!(denied.status, 401, "{}", denied.text());
+}
+
+/// Random edits on two devices. Every written body must survive, and the folders end identical.
+/// Ignored by default. `cargo test -p scenario --test two_node -- --ignored --nocapture`
+#[test]
+#[ignore = "seeded soak; run with --ignored --nocapture"]
+fn soak_keeps_every_edit() {
+    let seed = std::env::var("SINKD_SOAK_SEED")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        });
+    println!("soak seed {seed}");
+    let mut rng = seed | 1;
+    let mut next = || {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        rng
+    };
+
+    let hub = Hub::start(17527, "515151");
+    let mut alice = hub.client("alice", Path::new("~/notes"), &[]);
+    let mut bob = hub.client("bob", Path::new("~/notes"), &[]);
+    alice.start();
+    bob.start();
+    let alice_notes = alice.home.join("notes");
+    let bob_notes = bob.home.join("notes");
+
+    let mut written = Vec::new();
+    for step in 0..24 {
+        let who = if next() % 2 == 0 {
+            &alice_notes
+        } else {
+            &bob_notes
+        };
+        let name = format!("f{step}.txt");
+        let body = format!("seed {seed} step {step} {}\n", next());
+        fs::create_dir_all(who).unwrap();
+        fs::write(who.join(&name), &body).unwrap();
+        written.push(body);
+        if step % 6 == 5 {
+            bob.stop();
+            thread::sleep(Duration::from_millis(400));
+            bob.start();
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    bob.stop();
+    fs::create_dir_all(&alice_notes).unwrap();
+    fs::create_dir_all(&bob_notes).unwrap();
+    fs::write(alice_notes.join("same.txt"), format!("alice {seed}\n")).unwrap();
+    fs::write(bob_notes.join("same.txt"), format!("bob {seed}\n")).unwrap();
+    written.push(format!("alice {seed}\n"));
+    written.push(format!("bob {seed}\n"));
+    thread::sleep(Duration::from_millis(50));
+    bob.start();
+
+    hub.wait("soak settled", &[&alice, &bob], || {
+        same_files(&alice_notes, &bob_notes)
+    });
+
+    let mut seen = String::new();
+    for root in [
+        &alice_notes,
+        &bob_notes,
+        &alice.home.join("sinkd/_conflicts_"),
+        &bob.home.join("sinkd/_conflicts_"),
+    ] {
+        collect_text(root, &mut seen);
+    }
+    for body in &written {
+        assert!(seen.contains(body.trim()), "lost edit {body:?}\n{seen}");
+    }
+}
+
+fn same_files(a: &Path, b: &Path) -> bool {
+    let left = file_map(a);
+    let right = file_map(b);
+    !left.is_empty() && left == right
+}
+
+fn file_map(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if let Ok(bytes) = fs::read(&path) {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, bytes);
+            }
+        }
+    }
+    walk(root, root, &mut out);
+    out
+}
+
+fn collect_text(root: &Path, out: &mut String) {
+    for bytes in file_map(root).into_values() {
+        out.push_str(&String::from_utf8_lossy(&bytes));
+        out.push('\n');
+    }
 }
 
 const PNG: &[u8] = &[
