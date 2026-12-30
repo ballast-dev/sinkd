@@ -164,6 +164,7 @@ mod tests {
     fn the_tray_sees_hub_pause_and_a_transfer() {
         let watch = Watch {
             path: PathBuf::from("/data/notes"),
+            typed: "/data/notes".into(),
             share: false,
             ignore: Vec::new(),
         };

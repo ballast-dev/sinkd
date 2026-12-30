@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+libc = "0.2"
 env_logger.workspace = true
 log.workspace = true
 notify = "8"
@@ -31,6 +32,8 @@ sinkd-proto = { path = "../sinkd-proto" }
 serde.workspace = true
 serde_json.workspace = true
 sinkd-reflect = { path = "../sinkd-reflect" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
 tokio.workspace = true
 toml.workspace = true
 zenoh.workspace = true

@@ -2200,12 +2200,8 @@ fn drop_stopped(stopped: &[(String, bool)], delete: bool) -> Result<(), String> 
     let state = sinkd_core::state_dir("sinkd");
     runtime::block_on(async {
         let client = sinkd_client::HubClient::open(None, &state, None).await?;
-        let user = sinkd_core::user_name();
-        for (path, share) in stopped {
-            let expanded = sinkd_core::expand(path);
-            let canon = expanded.canonicalize().unwrap_or(expanded);
-            let id = sinkd_core::anchor_id(&canon.to_string_lossy());
-            client.drop_anchor(id, user.clone(), *share, delete).await?;
+        for (path, _share) in stopped {
+            client.drop_anchor(path.clone(), delete).await?;
         }
         client.close().await
     })

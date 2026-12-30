@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use sinkd_client::{
-    load_client, pair, pause_running, reload_running, resume_running, run, status_running,
-    stop_running, ClientOverrides,
+    load_client, pause_running, reload_running, resume_running, run, status_running, stop_running,
+    ClientOverrides,
 };
 use sinkd_core::{expand, runtime_dir, state_dir};
 use sinkd_reflect::{sync_ssh, Opts};
@@ -44,6 +44,10 @@ enum Cmd {
         code: Option<String>,
         #[arg(long)]
         pair_port: Option<u16>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
     Stop,
     Reload,
@@ -86,12 +90,24 @@ fn main() -> ExitCode {
             host,
             code,
             pair_port,
+            user,
+            fingerprint,
         }) => {
             let rt = tokio::runtime::Runtime::new().expect("runtime");
             match sinkd_client::parse_pair_target(&host, 7449, code) {
                 Ok((host, uri_port, code)) => {
                     let port = pair_port.unwrap_or(uri_port);
-                    rt.block_on(pair(&state, &host, port, code))
+                    rt.block_on(sinkd_client::pair_with(
+                        &state,
+                        &host,
+                        port,
+                        sinkd_client::PairRequest {
+                            code,
+                            user,
+                            password: None,
+                            fingerprint,
+                        },
+                    ))
                 }
                 Err(error) => Err(error),
             }

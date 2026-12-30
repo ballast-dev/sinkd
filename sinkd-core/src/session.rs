@@ -23,12 +23,32 @@ pub async fn open_session(
     let ca = esc(ca_pem);
     let cert = esc(cert_pem);
     let key = esc(key_pem);
-    let (mode, listen, connect, tls_identity) = match role {
+    let (mode, listen, connect, tls_identity, acl) = match role {
         Role::Server { bind, port } => (
             "router".to_string(),
             format!("[\"tls/{}\"]", host_port(bind, port)),
             "[]".to_string(),
             format!("listen_private_key: \"{key}\", listen_certificate: \"{cert}\","),
+            // Only the hub may answer queries or publish heads. Paired devices
+            // share this network, so a client certificate must not be enough
+            // to pose as the hub.
+            r#",
+            access_control: {
+                enabled: true,
+                default_permission: "deny",
+                rules: [
+                    { id: "hub", key_exprs: ["sinkd/**"], messages: ["put", "query", "reply", "declare_subscriber", "declare_queryable", "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"], permission: "allow" },
+                    { id: "device", key_exprs: ["sinkd/**"], messages: ["query", "reply", "declare_subscriber", "liveliness_query", "declare_liveliness_subscriber"], permission: "allow" }
+                ],
+                subjects: [
+                    { id: "hub", cert_common_names: ["sinkd-server"] },
+                    { id: "device" }
+                ],
+                policies: [
+                    { rules: ["hub"], subjects: ["hub"] },
+                    { rules: ["device"], subjects: ["device"] }
+                ]
+            }"#,
         ),
         Role::Client { host, port } => {
             let endpoints = connect_endpoints(host, port).await;
@@ -37,6 +57,7 @@ pub async fn open_session(
                 "[]".to_string(),
                 endpoints,
                 format!("connect_private_key: \"{key}\", connect_certificate: \"{cert}\","),
+                "",
             )
         }
     };
@@ -57,7 +78,7 @@ pub async fn open_session(
                         {tls_identity}
                     }}
                 }}
-            }}
+            }}{acl}
         }}"#
     );
     let config = zenoh::Config::from_json5(&json).map_err(|e| format!("zenoh config: {e}"))?;

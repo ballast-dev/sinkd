@@ -1,13 +1,19 @@
 //! Shared pieces for the sinkd client and server.
 
+pub(crate) mod accounts;
 mod auth;
 mod control;
 mod draft;
 pub mod ignore;
 pub mod manifest;
+pub mod merge;
 mod paths;
 mod session;
 
+pub use accounts::{
+    admit_user, device_secret, fingerprint_sha256, issue_device, load_devices, normalize_user,
+    remove_device, set_password, Device,
+};
 pub use auth::{
     ensure_client_id, ensure_server_identity, ensure_web_cert, issue_client, load_client_bundle,
     load_peers, remove_peer, save_client_bundle, save_peer, secrets_eq, ClientBundle,
@@ -21,10 +27,11 @@ pub use draft::{
     save_client_draft, AnchorDraft, ClientDraft,
 };
 pub use ignore::Rules;
-pub use manifest::{conflict_name, dirty, dirty_with, preserve, scan, scan_with, Manifest};
+pub use manifest::{conflict_name, dirty, dirty_with, preserve, scan, scan_with, FileMeta, Manifest};
+pub use merge::{decide, Decision};
 pub use paths::{
-    anchor_id, anchor_key, bare_host, config_dir, expand, host_port, hostname, random_bytes,
-    runtime_dir, sanitize, state_dir, user_name,
+    anchor_id, anchor_key, bare_host, config_dir, expand, hex_encode, host_port, hostname, hub_name,
+    random_bytes, runtime_dir, sanitize, state_dir, user_name,
 };
 pub use session::{open_session, Role};
 
@@ -35,6 +42,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone)]
 pub struct Watch {
     pub path: PathBuf,
+    /// Path as typed in config or on the command line, before canonicalize.
+    pub typed: String,
     pub share: bool,
     pub ignore: Vec<String>,
 }
@@ -185,6 +194,7 @@ pub fn load_client(
                 out.push(watch);
             } else {
                 out.push(Watch {
+                    typed: path.to_string_lossy().into_owned(),
                     path,
                     share: false,
                     ignore: Vec::new(),
@@ -199,6 +209,7 @@ pub fn load_client(
                 out.push(watch.clone());
             } else {
                 out.push(Watch {
+                    typed: path.to_string_lossy().into_owned(),
                     path,
                     share: true,
                     ignore: Vec::new(),
@@ -230,12 +241,14 @@ fn watches_from_file(file: &ClientFile) -> Vec<Watch> {
         };
         out.push(Watch {
             path: expand(&path),
+            typed: path,
             share: false,
             ignore,
         });
     }
     for path in file.shares.clone().unwrap_or_default() {
         out.push(Watch {
+            typed: path.clone(),
             path: expand(&path),
             share: true,
             ignore: Vec::new(),

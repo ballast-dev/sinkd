@@ -6014,15 +6014,18 @@ version = "0.7.0"
 dependencies = [
  "clap 4.5.53",
  "env_logger",
+ "libc",
  "log",
  "notify",
  "notify-debouncer-full",
+ "rustls",
  "serde",
  "serde_json",
  "sinkd-core",
  "sinkd-proto",
  "sinkd-reflect",
  "tokio",
+ "tokio-rustls",
  "toml",
  "zenoh",
 ]
@@ -6031,11 +6034,13 @@ dependencies = [
 name = "sinkd-core"
 version = "0.7.0"
 dependencies = [
+ "argon2",
  "libc",
  "log",
  "postcard",
  "rcgen",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "toml",
@@ -6085,6 +6090,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sinkd-core",
  "sinkd-proto",
  "sinkd-reflect",

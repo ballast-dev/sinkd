@@ -90,13 +90,26 @@ pub fn anchor_id(path: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Hub folder name for a typed anchor path. `~/notes` becomes `notes`.
+/// An absolute path becomes `abs/etc/something`.
 #[must_use]
-pub fn anchor_key(user: &str, id: &str, share: bool) -> String {
-    if share {
-        format!("share/{id}")
-    } else {
-        format!("{}/{id}", sanitize(user))
+pub fn hub_name(typed: &str) -> String {
+    let typed = typed.trim().trim_end_matches('/');
+    if typed == "~" {
+        return "home".into();
     }
+    if let Some(rest) = typed.strip_prefix("~/") {
+        return rest.to_string();
+    }
+    if let Some(rest) = typed.strip_prefix('/') {
+        return format!("abs/{rest}");
+    }
+    typed.to_string()
+}
+
+#[must_use]
+pub fn anchor_key(user: &str, typed: &str, _share: bool) -> String {
+    format!("{}/{}", sanitize(user), hub_name(typed))
 }
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {

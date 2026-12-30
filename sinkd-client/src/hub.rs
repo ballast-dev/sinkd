@@ -53,20 +53,9 @@ impl HubClient {
         self.session.close().await.map_err(|e| e.to_string())
     }
 
-    pub async fn drop_anchor(
-        &self,
-        anchor_id: String,
-        user: String,
-        share: bool,
-        delete: bool,
-    ) -> Result<(), String> {
+    pub async fn drop_anchor(&self, name: String, delete: bool) -> Result<(), String> {
         match self
-            .rpc(Body::Drop {
-                anchor_id,
-                user,
-                share,
-                delete,
-            })
+            .rpc(Body::Drop { name, delete })
             .await?
         {
             Reply::Ok => Ok(()),

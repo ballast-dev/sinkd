@@ -9,12 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sinkd_core::{
-    anchor_key, atomic_write, ensure_server_identity, issue_client, load_peers, open_session,
-    random_bytes, secrets_eq, serve, socket_path, Role, Rules, ServerSettings,
+    admit_user, anchor_key, atomic_write, ensure_server_identity, fingerprint_sha256, issue_client,
+    issue_device, load_peers, open_session, random_bytes, secrets_eq, serve, socket_path, Role,
+    Rules, ServerSettings,
 };
 use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
-    Request, WatchAnchor, VERSION,
+    Request, TreeFile, WatchAnchor, VERSION,
 };
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +25,8 @@ use tokio::time::timeout;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AnchorStore {
+    #[serde(default)]
+    format: u32,
     anchors: HashMap<String, StoredAnchor>,
 }
 
@@ -33,6 +36,8 @@ struct StoredAnchor {
     path: String,
     user: String,
     share: bool,
+    #[serde(default)]
+    id: String,
 }
 
 struct Anchor {
@@ -40,7 +45,12 @@ struct Anchor {
     path: String,
     user: String,
     share: bool,
+    id: String,
     lock: Arc<Mutex<()>>,
+}
+
+fn new_anchor_id() -> String {
+    random_bytes::<16>().map_or_else(|_| "0".into(), |bytes| sinkd_core::hex_encode(&bytes))
 }
 
 enum JobKind {
@@ -82,6 +92,7 @@ struct Hub {
     anchors: HashMap<String, Anchor>,
     permits: HashMap<[u8; 16], Permit>,
     peers: HashMap<String, [u8; 32]>,
+    users: HashMap<String, String>,
     sync_root: PathBuf,
     state_dir: PathBuf,
     watches: HashMap<String, DeviceWatch>,
@@ -139,7 +150,18 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
     std::fs::create_dir_all(&settings.sync_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&settings.state_dir).map_err(|e| e.to_string())?;
     let identity = ensure_server_identity(&settings.state_dir)?;
+    let cert_file = std::fs::File::open(&identity.cert_pem).map_err(|e| e.to_string())?;
+    let cert_der = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_file))
+        .next()
+        .ok_or_else(|| "server cert is empty".to_string())?
+        .map_err(|e| e.to_string())?;
+    let fingerprint = fingerprint_sha256(cert_der.as_ref());
+    atomic_write(
+        &settings.state_dir.join("fingerprint"),
+        format!("{fingerprint}\n").as_bytes(),
+    )?;
     log::info!("server {}", identity.id);
+    log::info!("pair fingerprint {fingerprint}");
     let session = open_session(
         &identity.ca_pem,
         &identity.cert_pem,
@@ -161,6 +183,7 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         anchors: load_anchors(&settings.sync_root)?,
         permits: HashMap::new(),
         peers: load_peers(&settings.state_dir)?,
+        users: load_users(&settings.state_dir)?,
         sync_root: settings.sync_root.clone(),
         state_dir: settings.state_dir.clone(),
         watches: load_watches(&settings.state_dir)?,
@@ -236,7 +259,11 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
             _ = tokio::signal::ctrl_c() => { let _ = stop_tx.send(true); }
             _ = reload_rx.recv() => {
                 if let Ok(peers) = load_peers(&settings.state_dir) {
-                    hub.lock().await.peers = peers;
+                    let mut locked = hub.lock().await;
+                    locked.peers = peers;
+                    if let Ok(users) = load_users(&settings.state_dir) {
+                        locked.users = users;
+                    }
                     log::info!("reloaded peers");
                 }
             }
@@ -245,8 +272,12 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
                     let state = settings.state_dir.clone();
                     let code = settings.fixed_pair_code.clone();
                     let hub = Arc::clone(&hub);
+                    let cert = settings.state_dir.join("cert.pem");
+                    let key = settings.state_dir.join("key.pem");
                     tokio::spawn(async move {
-                        if let Err(e) = handle_pair(sock, &state, code.as_deref(), &hub).await {
+                        if let Err(e) =
+                            handle_pair(sock, &state, code.as_deref(), &hub, &cert, &key).await
+                        {
                             log::warn!("pair {addr}: {e}");
                         }
                     });
@@ -283,13 +314,19 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
 }
 
 async fn handle_pair(
-    mut sock: TcpStream,
+    sock: TcpStream,
     state: &Path,
     fixed: Option<&str>,
     hub: &SharedHub,
+    cert_path: &Path,
+    key_path: &Path,
 ) -> Result<(), String> {
-    let client_id = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
-    let client_id = client_id.trim().to_string();
+    let acceptor = pair_acceptor(cert_path, key_path)?;
+    let mut sock = acceptor
+        .accept(sock)
+        .await
+        .map_err(|e| format!("pair tls: {e}"))?;
+    let user = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
     let code = match take_code(fixed, &mut hub.lock().await.pending) {
         Some(code) => code,
         None => format!(
@@ -297,36 +334,82 @@ async fn handle_pair(
             u32::from_be_bytes(random_bytes::<4>()?) % 1_000_000
         ),
     };
-    eprintln!("pair code {code} for client {client_id}");
+    eprintln!("pair code {code} for user {}", user.trim());
     sd_status(&format!("pair code {code}"));
     let _ = sinkd_core::write_pair_code(state, &code);
     let _clear = ClearStatus;
     write_frame(&mut sock, b"ready").await?;
     let typed = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
+    let password = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
+    let old_id = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
+    let old_secret = read_frame(&mut sock).await?;
     if typed.trim() != code {
         write_frame(&mut sock, b"no").await?;
         return Err("pair code rejected".into());
     }
+    let user = match admit_user(state, user.trim(), password.trim()) {
+        Ok(user) => user,
+        Err(message) => {
+            write_frame(&mut sock, message.as_bytes()).await?;
+            return Err(message);
+        }
+    };
+    let retire = if old_secret.len() == 32 {
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&old_secret);
+        Some((old_id.trim().to_string(), secret))
+    } else {
+        None
+    };
+    let host = String::new();
+    let (client_id, secret) = issue_device(
+        state,
+        &user,
+        &host,
+        retire.as_ref().map(|(id, secret)| (id.as_str(), secret)),
+    )?;
     let server_id = std::fs::read_to_string(state.join("id")).map_err(|e| e.to_string())?;
-    let (ca, cert, key, secret) = issue_client(state, &client_id)?;
+    let (ca, cert, key, _) = issue_client(state, &client_id)?;
     {
         let mut locked = hub.lock().await;
         locked.peers = load_peers(state)?;
+        locked.users = load_users(state)?;
         let next = locked.pair_gen.borrow().saturating_add(1);
         let _ = locked.pair_gen.send(next);
     }
     write_frame(&mut sock, b"ok").await?;
+    write_frame(&mut sock, client_id.as_bytes()).await?;
     write_frame(&mut sock, server_id.trim().as_bytes()).await?;
     write_frame(&mut sock, ca.as_bytes()).await?;
     write_frame(&mut sock, cert.as_bytes()).await?;
     write_frame(&mut sock, key.as_bytes()).await?;
     write_frame(&mut sock, &secret).await?;
     sinkd_core::clear_pair_code(state);
-    log::info!("paired {client_id}");
+    log::info!("paired {client_id} as {user}");
     Ok(())
 }
 
-async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
+fn pair_acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert_file = std::fs::File::open(cert).map_err(|e| e.to_string())?;
+    let key_file = std::fs::File::open(key).map_err(|e| e.to_string())?;
+    let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_file))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_file))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "pair key is empty".to_string())?;
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| e.to_string())?;
+    Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)))
+}
+
+async fn read_frame<S>(sock: &mut S) -> Result<Vec<u8>, String>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut len_buf = [0u8; 4];
     timeout(Duration::from_secs(60), sock.read_exact(&mut len_buf))
         .await
@@ -344,7 +427,10 @@ async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-async fn write_frame(sock: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+async fn write_frame<S>(sock: &mut S, bytes: &[u8]) -> Result<(), String>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let len = u32::try_from(bytes.len()).map_err(|_| "frame too large".to_string())?;
     sock.write_all(&len.to_be_bytes())
         .await
@@ -370,10 +456,8 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
     }
     match &request.body {
         Body::Push {
-            anchor_id,
+            name,
             path,
-            user,
-            share,
             basis,
             ignore,
         } => {
@@ -381,10 +465,8 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
                 hub,
                 data_port,
                 &request,
-                anchor_id,
+                name,
                 path,
-                user,
-                *share,
                 ignore.clone(),
                 Some(*basis),
                 true,
@@ -394,10 +476,8 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
             .await
         }
         Body::Pull {
-            anchor_id,
+            name,
             path,
-            user,
-            share,
             delete,
             update_only,
             ignore,
@@ -406,10 +486,8 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
                 hub,
                 data_port,
                 &request,
-                anchor_id,
+                name,
                 path,
-                user,
-                *share,
                 ignore.clone(),
                 None,
                 false,
@@ -423,17 +501,9 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
         Body::Get { anchor_key, path } => {
             get_grant(hub, data_port, &request, anchor_key, path).await
         }
-        Body::Watch {
-            host,
-            user,
-            anchors,
-        } => set_watch(hub, &request, host, user, anchors).await,
-        Body::Drop {
-            anchor_id,
-            user,
-            share,
-            delete,
-        } => drop_watch(hub, &request, anchor_id, user, *share, *delete).await,
+        Body::Watch { host, anchors } => set_watch(hub, &request, host, anchors).await,
+        Body::Drop { name, delete } => drop_watch(hub, &request, name, *delete).await,
+        Body::Tree { name, path } => tree(hub, &request, name, path).await,
     }
 }
 
@@ -442,24 +512,29 @@ async fn grant(
     hub: &SharedHub,
     data_port: u16,
     request: &Request,
-    anchor_id: &str,
+    name: &str,
     path: &str,
-    user: &str,
-    share: bool,
     ignore: Vec<String>,
     basis: Option<u64>,
     client_sends: bool,
     delete: bool,
     update_only: bool,
 ) -> Reply {
-    let key = anchor_key(user, anchor_id, share);
-    if let Err(e) = ensure_anchor(hub, &key, path, user, share).await {
+    let user = {
+        let mut locked = hub.lock().await;
+        match auth(&mut locked, request) {
+            Ok(user) => user,
+            Err(message) => return Reply::Failed { message },
+        }
+    };
+    let key = anchor_key(&user, name, false);
+    if let Err(e) = ensure_anchor(hub, &key, path, &user, false).await {
         return Reply::Failed { message: e };
     }
     let lock = {
         let mut hub = hub.lock().await;
         match auth(&mut hub, request) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(message) => return Reply::Failed { message },
         }
         let Some(anchor) = hub.anchors.get(&key) else {
@@ -536,16 +611,22 @@ async fn grant(
     }
 }
 
-fn auth(hub: &mut Hub, request: &Request) -> Result<(), String> {
+fn auth(hub: &mut Hub, request: &Request) -> Result<String, String> {
     let Some(secret) = hub.peers.get(&request.client_id).copied() else {
         return Err("client is not paired".into());
     };
-    if secrets_eq(&secret, &request.secret) {
-        hub.seen.insert(request.client_id.clone(), unix_now());
-        Ok(())
-    } else {
-        Err("bad client secret".into())
+    if !secrets_eq(&secret, &request.secret) {
+        return Err("bad client secret".into());
     }
+    hub.seen.insert(request.client_id.clone(), unix_now());
+    hub.users
+        .get(&request.client_id)
+        .cloned()
+        .ok_or_else(|| "client is not paired".into())
+}
+
+fn owns(user: &str, key: &str) -> bool {
+    key.starts_with(&format!("{user}/"))
 }
 
 fn unix_now() -> i64 {
@@ -585,6 +666,7 @@ async fn ensure_anchor(
             path: path.to_string(),
             user: user.to_string(),
             share,
+            id: new_anchor_id(),
             lock: Arc::new(Mutex::new(())),
         });
     let sync_root = locked.sync_root.clone();
@@ -615,14 +697,74 @@ fn safe_rel(path: &str) -> Result<PathBuf, String> {
     Ok(rel.to_path_buf())
 }
 
-async fn list_anchors(hub: &SharedHub, request: &Request) -> Reply {
+pub(crate) fn load_users(state: &Path) -> Result<HashMap<String, String>, String> {
+    Ok(sinkd_core::load_devices(state)?
+        .into_iter()
+        .map(|(id, device)| (id, device.user))
+        .collect())
+}
+
+async fn tree(hub: &SharedHub, request: &Request, name: &str, path: &str) -> Reply {
+    let user = {
+        let mut locked = hub.lock().await;
+        match auth(&mut locked, request) {
+            Ok(user) => user,
+            Err(message) => return Reply::Failed { message },
+        }
+    };
+    let key = anchor_key(&user, name, false);
+    if let Err(message) = ensure_anchor(hub, &key, path, &user, false).await {
+        return Reply::Failed { message };
+    }
     let mut locked = hub.lock().await;
     if let Err(message) = auth(&mut locked, request) {
         return Reply::Failed { message };
     }
+    let Some(anchor) = locked.anchors.get_mut(&key) else {
+        return Reply::Failed {
+            message: "missing anchor".into(),
+        };
+    };
+    if anchor.id.is_empty() {
+        anchor.id = new_anchor_id();
+        let sync_root = locked.sync_root.clone();
+        if let Err(message) = save_anchors(&locked, &sync_root) {
+            return Reply::Failed { message };
+        }
+    }
+    let Some(anchor) = locked.anchors.get(&key) else {
+        return Reply::Failed {
+            message: "missing anchor".into(),
+        };
+    };
+    let root = locked.sync_root.join(&key);
+    let scanned = sinkd_core::scan_with(&root, &Rules::load(&root, &[]));
+    let files = scanned
+        .files
+        .into_iter()
+        .map(|(path, meta)| TreeFile {
+            path,
+            size: meta.size,
+            mtime: meta.mtime,
+        })
+        .collect();
+    Reply::Tree {
+        head: anchor.generation,
+        id: anchor.id.clone(),
+        files,
+    }
+}
+
+async fn list_anchors(hub: &SharedHub, request: &Request) -> Reply {
+    let mut locked = hub.lock().await;
+    let user = match auth(&mut locked, request) {
+        Ok(user) => user,
+        Err(message) => return Reply::Failed { message },
+    };
     let mut anchors: Vec<AnchorInfo> = locked
         .anchors
         .iter()
+        .filter(|(key, _)| owns(&user, key))
         .map(|(key, anchor)| AnchorInfo {
             key: key.clone(),
             path: anchor.path.clone(),
@@ -641,8 +783,14 @@ async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &st
         Err(message) => return Reply::Failed { message },
     };
     let mut locked = hub.lock().await;
-    if let Err(message) = auth(&mut locked, request) {
-        return Reply::Failed { message };
+    let user = match auth(&mut locked, request) {
+        Ok(user) => user,
+        Err(message) => return Reply::Failed { message },
+    };
+    if !owns(&user, anchor_key) {
+        return Reply::Failed {
+            message: "missing anchor".into(),
+        };
     }
     let Some(anchor) = locked.anchors.get(anchor_key) else {
         return Reply::Failed {
@@ -711,8 +859,14 @@ async fn get_grant(
     };
     let lock = {
         let mut locked = hub.lock().await;
-        if let Err(message) = auth(&mut locked, request) {
-            return Reply::Failed { message };
+        let user = match auth(&mut locked, request) {
+            Ok(user) => user,
+            Err(message) => return Reply::Failed { message },
+        };
+        if !owns(&user, anchor_key) {
+            return Reply::Failed {
+                message: "missing anchor".into(),
+            };
         }
         let Some(anchor) = locked.anchors.get(anchor_key) else {
             return Reply::Failed {
@@ -871,16 +1025,16 @@ async fn set_watch(
     hub: &SharedHub,
     request: &Request,
     host: &str,
-    user: &str,
     anchors: &[WatchAnchor],
 ) -> Reply {
     let mut locked = hub.lock().await;
-    if let Err(message) = auth(&mut locked, request) {
-        return Reply::Failed { message };
-    }
+    let user = match auth(&mut locked, request) {
+        Ok(user) => user,
+        Err(message) => return Reply::Failed { message },
+    };
     let keys = anchors
         .iter()
-        .map(|anchor| anchor_key(user, &anchor.anchor_id, anchor.share))
+        .map(|anchor| anchor_key(&user, &anchor.name, false))
         .collect();
     locked.watches.insert(
         request.client_id.clone(),
@@ -898,16 +1052,15 @@ async fn set_watch(
 async fn drop_watch(
     hub: &SharedHub,
     request: &Request,
-    anchor_id: &str,
-    user: &str,
-    share: bool,
+    name: &str,
     delete: bool,
 ) -> Reply {
     let mut locked = hub.lock().await;
-    if let Err(message) = auth(&mut locked, request) {
-        return Reply::Failed { message };
-    }
-    let key = anchor_key(user, anchor_id, share);
+    let user = match auth(&mut locked, request) {
+        Ok(user) => user,
+        Err(message) => return Reply::Failed { message },
+    };
+    let key = anchor_key(&user, name, false);
     if let Some(device) = locked.watches.get_mut(&request.client_id) {
         device.keys.retain(|watched| watched != &key);
     }
@@ -996,6 +1149,11 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
     }
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let store: AnchorStore = toml::from_str(&text).map_err(|e| e.to_string())?;
+    if store.format != 1 {
+        return Err(
+            "hub data has no format version; this release needs a fresh sync root".into(),
+        );
+    }
     Ok(store
         .anchors
         .into_iter()
@@ -1007,6 +1165,7 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
                     path: stored.path,
                     user: stored.user,
                     share: stored.share,
+                    id: stored.id,
                     lock: Arc::new(Mutex::new(())),
                 },
             )
@@ -1016,6 +1175,7 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
 
 fn save_anchors(hub: &Hub, sync_root: &Path) -> Result<(), String> {
     let store = AnchorStore {
+        format: 1,
         anchors: hub
             .anchors
             .iter()
@@ -1027,6 +1187,7 @@ fn save_anchors(hub: &Hub, sync_root: &Path) -> Result<(), String> {
                         path: anchor.path.clone(),
                         user: anchor.user.clone(),
                         share: anchor.share,
+                        id: anchor.id.clone(),
                     },
                 )
             })
@@ -1112,6 +1273,7 @@ mod watch_test {
             anchors: HashMap::new(),
             permits: HashMap::new(),
             peers: HashMap::new(),
+            users: HashMap::new(),
             sync_root: root.to_path_buf(),
             state_dir: root.join("state"),
             watches: HashMap::new(),
@@ -1137,6 +1299,7 @@ mod watch_test {
                 path: "/Users/tony/Desktop".into(),
                 user: "tony".into(),
                 share: false,
+                id: "id".into(),
                 lock: Arc::new(Mutex::new(())),
             },
         );
@@ -1164,6 +1327,7 @@ mod watch_test {
                 path: "/Users/tony/Desktop".into(),
                 user: "tony".into(),
                 share: false,
+                id: "id".into(),
                 lock: Arc::new(Mutex::new(())),
             },
         );

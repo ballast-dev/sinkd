@@ -576,6 +576,7 @@ async fn revoke(
     remove_peer(&web.state_dir, &query.id).map_err(ApiError::bad)?;
     let mut hub = web.hub.lock().await;
     hub.peers = load_peers(&web.state_dir).map_err(ApiError::bad)?;
+    hub.users = crate::load_users(&web.state_dir).map_err(ApiError::bad)?;
     hub.seen.remove(&query.id);
     clear_device_watches(&mut hub, &query.id).map_err(ApiError::bad)?;
     Ok(Json(json!({ "ok": true })))

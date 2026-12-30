@@ -103,7 +103,6 @@ pub fn issue_client(
     let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
     let (cert_pem, key_pem) = sign(client_id, &ca_cert, &ca_key)?;
     let secret = random_bytes::<32>()?;
-    save_peer(state, client_id, secret)?;
     Ok((ca_pem, cert_pem, key_pem, secret))
 }
 
@@ -112,6 +111,14 @@ pub fn peers_path(state: &Path) -> PathBuf {
 }
 
 pub fn load_peers(state: &Path) -> Result<HashMap<String, [u8; 32]>, String> {
+    let devices = crate::load_devices(state)?;
+    if !devices.is_empty() || crate::accounts::devices_path(state).exists() {
+        let mut peers = HashMap::new();
+        for (id, device) in devices {
+            peers.insert(id, crate::device_secret(&device)?);
+        }
+        return Ok(peers);
+    }
     let path = peers_path(state);
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(HashMap::new());
@@ -142,6 +149,9 @@ pub fn save_peer(state: &Path, client_id: &str, secret: [u8; 32]) -> Result<(), 
 }
 
 pub fn remove_peer(state: &Path, client_id: &str) -> Result<(), String> {
+    if crate::accounts::devices_path(state).exists() {
+        return crate::remove_device(state, client_id);
+    }
     let _turn = PEERS_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let mut peers = load_peers(state)?;
     peers.remove(client_id);

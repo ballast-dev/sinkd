@@ -73,11 +73,17 @@ fn bin(name: &str) -> PathBuf {
     path
 }
 
-fn spawn(bin: &Path, args: &[&str], log: &Path) -> Stop {
-    spawn_env(bin, args, log, &[])
+fn spawn_env(bin: &Path, args: &[&str], log: &Path, env: &[(&str, &str)]) -> Stop {
+    spawn_env_cwd(bin, args, log, env, None)
 }
 
-fn spawn_env(bin: &Path, args: &[&str], log: &Path, env: &[(&str, &str)]) -> Stop {
+fn spawn_env_cwd(
+    bin: &Path,
+    args: &[&str],
+    log: &Path,
+    env: &[(&str, &str)],
+    cwd: Option<&Path>,
+) -> Stop {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -89,6 +95,9 @@ fn spawn_env(bin: &Path, args: &[&str], log: &Path, env: &[(&str, &str)]) -> Sto
         .stderr(Stdio::from(file));
     for (key, value) in env {
         cmd.env(key, value);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
     }
     let child = cmd
         .spawn()
@@ -267,7 +276,17 @@ struct Client {
     log: PathBuf,
     args: Vec<String>,
     cli: PathBuf,
+    home: PathBuf,
     child: Option<Stop>,
+}
+
+impl Client {
+    fn env(&self) -> [(&str, &str); 2] {
+        [
+            ("HOME", self.home.to_str().expect("home path")),
+            ("USER", "tony"),
+        ]
+    }
 }
 
 impl Hub {
@@ -363,7 +382,9 @@ impl Hub {
     }
 
     /// Pairs a client named `name` with one anchor and its ignore list. Not started yet.
+    /// Each client gets its own HOME so `~/…` anchors expand on that machine only.
     fn client(&self, name: &str, anchor: &Path, ignore: &[&str]) -> Client {
+        let home = self.dir(&format!("{name}-home"));
         let state = self.dir(&format!("{name}-state"));
         let run = self.dir(&format!("{name}-run"));
         let cfg = self.root.path().join(format!("{name}.toml"));
@@ -384,6 +405,9 @@ impl Hub {
         .unwrap();
         let pair_log = self.root.path().join(format!("{name}-pair.log"));
         let out = fs::File::create(&pair_log).unwrap();
+        let home_s = home.to_string_lossy().into_owned();
+        let fingerprint = fs::read_to_string(self.root.path().join("srv-state/fingerprint"))
+            .unwrap_or_default();
         let status = Command::new(&self.cli)
             .args([
                 "--state-dir",
@@ -392,8 +416,15 @@ impl Hub {
                 "127.0.0.1",
                 "--code",
                 &self.code,
+                "--user",
+                "tony",
+                "--fingerprint",
+                fingerprint.trim(),
             ])
             .args(["--pair-port", &self.pair.to_string()])
+            .env("HOME", &home_s)
+            .env("USER", "tony")
+            .env("SINKD_PASSWORD", "password1")
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(out))
             .status()
@@ -416,6 +447,7 @@ impl Hub {
                 "127.0.0.1".into(),
             ],
             cli: self.cli.clone(),
+            home,
             child: None,
         }
     }
@@ -457,13 +489,128 @@ impl Client {
     fn start(&mut self) {
         let seen = count_lines(&self.log, "watching");
         let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
-        self.child = Some(spawn(&self.cli, &args, &self.log));
+        let env = self.env();
+        self.child = Some(spawn_env_cwd(
+            &self.cli,
+            &args,
+            &self.log,
+            &env,
+            Some(&self.home),
+        ));
         wait_lines(&self.log, "watching", seen + 1, Duration::from_secs(20));
     }
 
     fn stop(&mut self) {
         self.child = None;
     }
+}
+
+/// The anchor id is a hash of the absolute path, so two clients share a folder
+/// only when they take turns on the same directory. Bob edits while stopped.
+/// Alice then writes a newer version. When Bob comes back, his edit must still
+/// be on the hub or saved as a conflict. The first pull is update-only, so a
+/// newer hub file replaces Bob's copy and the later scan marks the tree clean.
+#[test]
+fn offline_edit_is_not_lost() {
+    let hub = Hub::start(17507, "494949");
+    let anchor = hub.dir("anchor");
+    let alice_dir = hub.root.path().join("anchor-alice");
+    let mut alice = hub.client("alice", &anchor, &[]);
+    alice.start();
+    write(&anchor.join("note.txt"), "v1\n");
+    hub.wait("alice push", &[&alice], || hub.has("note.txt"));
+    alice.stop();
+    fs::rename(&anchor, &alice_dir).unwrap();
+
+    fs::create_dir_all(&anchor).unwrap();
+    let mut bob = hub.client("bob", &anchor, &[]);
+    bob.start();
+    hub.wait("bob did not get v1", &[&bob], || {
+        fs::read_to_string(anchor.join("note.txt")).ok().as_deref() == Some("v1\n")
+    });
+    bob.stop();
+    write(&anchor.join("note.txt"), "bob-offline\n");
+    let bob_dir = hub.root.path().join("anchor-bob");
+    fs::rename(&anchor, &bob_dir).unwrap();
+
+    fs::rename(&alice_dir, &anchor).unwrap();
+    alice.start();
+    hub.wait("alice did not see v1", &[&alice], || {
+        fs::read_to_string(anchor.join("note.txt")).ok().as_deref() == Some("v1\n")
+    });
+    thread::sleep(Duration::from_secs(1));
+    write(&anchor.join("note.txt"), "alice-later\n");
+    hub.wait("alice edit did not reach the hub", &[&alice], || {
+        find_file(&hub.sync, "note.txt")
+            .and_then(|path| fs::read_to_string(path).ok())
+            .as_deref()
+            == Some("alice-later\n")
+    });
+    alice.stop();
+    fs::rename(&anchor, &alice_dir).unwrap();
+
+    fs::rename(&bob_dir, &anchor).unwrap();
+    bob.start();
+    hub.wait("bob did not settle after coming back", &[&bob], || {
+        let note = fs::read_to_string(anchor.join("note.txt")).unwrap_or_default();
+        note == "alice-later\n" || note == "bob-offline\n"
+    });
+    thread::sleep(Duration::from_secs(2));
+
+    let hub_note = find_file(&hub.sync, "note.txt")
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let bob_note = fs::read_to_string(anchor.join("note.txt")).unwrap_or_default();
+    let saved = find_conflict(&hub.root.path().join("bob-state"), "bob-offline")
+        || find_conflict(&anchor, "bob-offline")
+        || find_conflict(&bob.home, "bob-offline");
+    assert!(
+        hub_note == "bob-offline\n" || bob_note == "bob-offline\n" || saved,
+        "bob's offline edit was lost\nhub={hub_note:?} bob={bob_note:?}\n{}",
+        hub.logs(&[&alice, &bob])
+    );
+}
+
+fn find_conflict(root: &Path, needle: &str) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if (name.contains("sinkd-conflict") || path.to_string_lossy().contains("_conflicts_"))
+                && fs::read_to_string(&path).is_ok_and(|text| text.contains(needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `~/notes` is the same hub folder even when the homes differ.
+#[test]
+fn tilde_notes_match_across_homes() {
+    let hub = Hub::start(17517, "505050");
+    let mut desktop = hub.client("desktop", Path::new("~/notes"), &[]);
+    let mut laptop = hub.client("laptop", Path::new("~/notes"), &[]);
+    fs::create_dir_all(desktop.home.join("notes")).unwrap();
+    fs::create_dir_all(laptop.home.join("notes")).unwrap();
+    desktop.start();
+    laptop.start();
+    write(&desktop.home.join("notes/from-desktop.txt"), "desktop\n");
+    hub.wait("laptop did not get the desktop file", &[&desktop, &laptop], || {
+        fs::read_to_string(laptop.home.join("notes/from-desktop.txt"))
+            .ok()
+            .as_deref()
+            == Some("desktop\n")
+    });
 }
 
 #[test]
@@ -536,17 +683,12 @@ fn pull_delete_keeps_receiver_ignored() {
     fs::remove_dir_all(&anchor).unwrap();
     fs::rename(&a_dir, &anchor).unwrap();
 
-    // Alice is behind. A new local edit forces a push, the hub says Behind, and alice pulls with delete.
+    // Alice is behind. The merge takes the hub delete and keeps her ignored file.
     alice.start();
     write(&anchor.join("nudge.txt"), "n\n");
     hub.wait("alice did not pull the delete", &[&alice, &bob], || {
         !anchor.join("tracked.txt").exists()
     });
-    assert!(
-        count_lines(&alice.log, "is behind") >= 1,
-        "alice never pulled as behind\n{}",
-        hub.logs(&[&alice])
-    );
     assert_eq!(
         fs::read_to_string(anchor.join("build/local.bin")).unwrap(),
         "alice-only\n",
@@ -765,14 +907,17 @@ fn admin_lists_previews_and_deletes_hub_copy() {
 
     let config = PathBuf::from(flag(&cli.args, "--config"));
     let state = PathBuf::from(flag(&cli.args, "--state-dir"));
-    let (user, id) = key.split_once('/').expect("user/id");
+    let name = dash["anchors"][0]["path"]
+        .as_str()
+        .expect("anchor path")
+        .to_string();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         let client = sinkd_client::HubClient::open(Some(&config), &state, Some("127.0.0.1".into()))
             .await
             .unwrap();
         client
-            .drop_anchor(id.to_string(), user.to_string(), false, false)
+            .drop_anchor(name.clone(), false)
             .await
             .unwrap();
         let _ = client.close().await;

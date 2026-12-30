@@ -46,15 +46,31 @@ struct Cli {
 enum Cmd {
     Stop,
     Reload,
+    /// Set a user's password. Reads the password from stdin or SINKD_PASSWORD.
+    Passwd {
+        user: String,
+    },
 }
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
     let runtime = cli.runtime_dir.clone().unwrap_or_else(runtime_dir);
+    let state = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| sinkd_core::state_dir("sinkd-srv"));
     let result = match cli.cmd {
         Some(Cmd::Stop) => notify(&socket_path(&runtime, "sinkd-srv.sock"), "stop"),
         Some(Cmd::Reload) => notify(&socket_path(&runtime, "sinkd-srv.sock"), "reload"),
+        Some(Cmd::Passwd { user }) => {
+            let password = std::env::var("SINKD_PASSWORD").unwrap_or_else(|_| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                line
+            });
+            sinkd_core::set_password(&state, &user, password.trim())
+        }
         None => {
             let web_tls = match cli.web_tls.as_deref() {
                 None => None,

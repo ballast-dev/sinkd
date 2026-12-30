@@ -12,12 +12,13 @@ use notify::RecursiveMode;
 use notify_debouncer_full::new_debouncer;
 use sinkd_core::ClientSettings;
 use sinkd_core::{
-    anchor_id, anchor_key, config_dir, ensure_client_id, hostname, load_client_bundle,
-    manifest_path, open_session, preserve, read_basis, remembered_host, save_client_bundle, serve,
-    socket_path, user_name, write_basis, Role, Watch,
+    anchor_key, config_dir, expand, hostname, load_client_bundle,
+    manifest_path, open_session, read_basis, remembered_host, save_client_bundle, serve,
+    socket_path, user_name, write_basis, Decision, FileMeta, Role, Watch,
 };
 use sinkd_proto::{
-    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, WatchAnchor, VERSION,
+    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, TreeFile, WatchAnchor,
+    VERSION,
 };
 use sinkd_reflect::{sync_socket, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -81,36 +82,75 @@ fn split_host_port(addr: &str) -> Result<(String, Option<u16>), String> {
     }
 }
 
+pub struct PairRequest {
+    pub code: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub fingerprint: Option<String>,
+}
+
 pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> Result<(), String> {
-    let client_id = ensure_client_id(state)?;
-    let mut sock = TcpStream::connect((host, port))
+    pair_with(
+        state,
+        host,
+        port,
+        PairRequest {
+            code,
+            user: None,
+            password: None,
+            fingerprint: None,
+        },
+    )
+    .await
+}
+
+pub async fn pair_with(
+    state: &Path,
+    host: &str,
+    port: u16,
+    req: PairRequest,
+) -> Result<(), String> {
+    let user = req
+        .user
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(user_name);
+    let password = match req.password.or_else(|| std::env::var("SINKD_PASSWORD").ok()) {
+        Some(password) if !password.is_empty() => password,
+        _ if std::io::IsTerminal::is_terminal(&std::io::stdin()) => read_secret("password: ")?,
+        _ => return Err("set SINKD_PASSWORD".into()),
+    };
+    confirm_switch(state, &user)?;
+    let tcp = TcpStream::connect((host, port))
         .await
         .map_err(|e| format!("pair {host}:{port}: {e}"))?;
-    write_frame(&mut sock, client_id.as_bytes()).await?;
+    let mut sock = pair_tls(tcp, req.fingerprint.as_deref()).await?;
+    write_frame(&mut sock, user.as_bytes()).await?;
     let ready = read_frame(&mut sock).await?;
     if ready != b"ready" {
         return Err("server did not accept a pair".into());
     }
-    let code = if let Some(code) = code {
+    let code = if let Some(code) = req.code {
         code
     } else {
         eprint!("code from the server: ");
-        let line = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            std::io::stdin()
-                .read_line(&mut line)
-                .map_err(|e| e.to_string())?;
-            Ok::<String, String>(line)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        line.trim().to_string()
+        read_line()?
     };
     write_frame(&mut sock, code.trim().as_bytes()).await?;
+    write_frame(&mut sock, password.as_bytes()).await?;
+    let old_id = std::fs::read_to_string(state.join("id")).unwrap_or_default();
+    let old_secret = std::fs::read(state.join("secret")).unwrap_or_default();
+    write_frame(&mut sock, old_id.trim().as_bytes()).await?;
+    write_frame(&mut sock, &old_secret).await?;
     let status = read_frame(&mut sock).await?;
     if status != b"ok" {
-        return Err("pair rejected".into());
+        let message = String::from_utf8_lossy(&status);
+        return Err(if message.is_empty() {
+            "pair rejected".into()
+        } else {
+            message.into_owned()
+        });
     }
+    let client_id = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
     let server_id = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
     let ca = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
     let cert = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
@@ -119,13 +159,167 @@ pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> 
     let secret: [u8; 32] = secret_bytes
         .try_into()
         .map_err(|_| "server secret was not 32 bytes".to_string())?;
+    std::fs::create_dir_all(state).map_err(|e| e.to_string())?;
+    sinkd_core::atomic_write(&state.join("id"), format!("{}\n", client_id.trim()).as_bytes())?;
+    sinkd_core::atomic_write(&state.join("user"), format!("{}\n", user.trim()).as_bytes())?;
     save_client_bundle(state, server_id.trim(), host, &ca, &cert, &key, &secret)?;
     log::info!("paired with {host} ({})", server_id.trim());
     Ok(())
 }
 
+fn confirm_switch(state: &Path, user: &str) -> Result<(), String> {
+    let Ok(previous) = std::fs::read_to_string(state.join("user")) else {
+        return Ok(());
+    };
+    let previous = previous.trim();
+    if previous.is_empty() || previous == user.trim().to_ascii_lowercase() {
+        return Ok(());
+    }
+    if std::env::var_os("SINKD_PAIR_YES").is_some() {
+        return Ok(());
+    }
+    eprintln!("this login is paired as {previous}; pairing as {user} will sync its folders to that account");
+    eprint!("continue? [y/N] ");
+    let answer = read_line()?;
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err("pair cancelled".into())
+    }
+}
+
+fn read_line() -> Result<String, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(line.trim().to_string())
+}
+
+fn read_secret(prompt: &str) -> Result<String, String> {
+    eprint!("{prompt}");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let fd = libc::STDIN_FILENO;
+    let mut term = unsafe {
+        let mut term = std::mem::zeroed::<libc::termios>();
+        if libc::tcgetattr(fd, &raw mut term) != 0 {
+            return read_line();
+        }
+        term
+    };
+    let original = term;
+    term.c_lflag &= !libc::ECHO;
+    unsafe {
+        libc::tcsetattr(fd, libc::TCSANOW, &raw const term);
+    }
+    let line = read_line();
+    unsafe {
+        libc::tcsetattr(fd, libc::TCSANOW, &raw const original);
+    }
+    eprintln!();
+    line
+}
+
+async fn pair_tls(
+    tcp: TcpStream,
+    fingerprint: Option<&str>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(Pin {
+            seen: std::sync::Arc::clone(&seen),
+        }))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from("sinkd-server")
+        .map_err(|e| e.to_string())?
+        .to_owned();
+    let sock = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("pair tls: {e}"))?;
+    let got = seen.lock().map_err(|_| "fingerprint lock".to_string())?.clone();
+    let want = fingerprint
+        .map(|text| text.chars().filter(char::is_ascii_hexdigit).collect::<String>())
+        .filter(|text| !text.is_empty());
+    if let Some(want) = want {
+        if !got.eq_ignore_ascii_case(&want) {
+            return Err("hub fingerprint does not match".into());
+        }
+    } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprintln!("hub fingerprint {got}");
+        eprint!("trust this hub? [y/N] ");
+        let answer = read_line()?;
+        if !(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")) {
+            return Err("pair cancelled".into());
+        }
+    } else {
+        return Err("pass --fingerprint".into());
+    }
+    Ok(sock)
+}
+
+#[derive(Debug)]
+struct Pin {
+    seen: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let fp = sinkd_core::fingerprint_sha256(end_entity.as_ref());
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = fp;
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 pub async fn run(settings: ClientSettings) -> Result<(), String> {
     let bundle = load_client_bundle(&settings.state_dir)?;
+    set_paired_user(&settings.state_dir);
     let session = open_session(
         &bundle.ca_pem,
         &bundle.cert_pem,
@@ -234,25 +428,6 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     // Watch events and the 30s rescan miss a clean folder the hub has never
     // seen, including one whose local basis is left over from an older hub.
     for watch in &watches {
-        if let Err(e) = pull(
-            &session,
-            &rpc,
-            &settings,
-            &bundle.id,
-            &bundle.secret,
-            watch,
-            false,
-            true,
-            &applying,
-            &live,
-            &paused,
-        )
-        .await
-        {
-            live.fail(&key_of(watch), &e);
-            log::warn!("{}: {e}", watch.path.display());
-            continue;
-        }
         if let Err(e) = sync_anchor(
             &session,
             &rpc,
@@ -309,21 +484,22 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     continue;
                 }
                 if let Some(watch) = watches.iter().find(|w| {
-                    anchor_key(&user_name(), &anchor_id(&w.path.to_string_lossy()), w.share) == event.anchor_key
+                    anchor_key(&paired_user(), &w.typed, false) == event.anchor_key
                 }) {
                     let watch = watch.clone();
-                    let manifest = sinkd_core::manifest::load(&manifest_path(&settings.state_dir, &key_of(&watch)));
-                    let result = if sinkd_core::dirty_with(
-                        &watch.path,
-                        &manifest,
-                        &sinkd_core::Rules::load(&watch.path, &watch.ignore),
+                    let result = sync_anchor(
+                        &session,
+                        &rpc,
+                        &settings,
+                        &bundle.id,
+                        &bundle.secret,
+                        &watch,
+                        true,
+                        &applying,
+                        &live,
+                        &paused,
                     )
-                    .is_empty()
-                    {
-                        pull(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, true, false, &applying, &live, &paused).await
-                    } else {
-                        sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, false, &applying, &live, &paused).await
-                    };
+                    .await;
                     if let Err(e) = result {
                         live.fail(&key_of(&watch), &e);
                         log::warn!("pull {}: {e}", watch.path.display());
@@ -332,11 +508,6 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
             }
             _ = rescan.tick() => {
                 for watch in &watches.clone() {
-                    let manifest = sinkd_core::manifest::load(&manifest_path(&settings.state_dir, &key_of(watch)));
-                    let rules = sinkd_core::Rules::load(&watch.path, &watch.ignore);
-                    if sinkd_core::dirty_with(&watch.path, &manifest, &rules).is_empty() {
-                        continue;
-                    }
                     if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, watch, false, &applying, &live, &paused).await {
                         live.fail(&key_of(watch), &e);
                         log::warn!("rescan {}: {e}", watch.path.display());
@@ -370,12 +541,23 @@ fn watch_for(watches: &[Watch], path: &Path) -> Option<Watch> {
         .cloned()
 }
 
+fn set_paired_user(state: &Path) {
+    let user = std::fs::read_to_string(state.join("user"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(user_name);
+    let _ = PAIRED_USER.set(user);
+}
+
+fn paired_user() -> String {
+    PAIRED_USER.get().cloned().unwrap_or_else(user_name)
+}
+
+static PAIRED_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn key_of(watch: &Watch) -> String {
-    anchor_key(
-        &user_name(),
-        &anchor_id(&watch.path.to_string_lossy()),
-        watch.share,
-    )
+    anchor_key(&paired_user(), &watch.typed, false)
 }
 
 async fn sync_anchor(
@@ -395,38 +577,115 @@ async fn sync_anchor(
     }
     let key = key_of(watch);
     let manifest_file = manifest_path(&settings.state_dir, &key);
-    let rules = sinkd_core::Rules::load(&watch.path, &watch.ignore);
-    let was_dirty = !sinkd_core::dirty_with(
-        &watch.path,
-        &sinkd_core::manifest::load(&manifest_file),
-        &rules,
-    )
-    .is_empty();
-    if read_basis(&settings.state_dir, &key).is_none() {
+    for _ in 0..5 {
+        let (head, hub_id, hub_files) =
+            fetch_tree(session, rpc, client_id, secret, watch).await?;
+        let mut manifest = sinkd_core::manifest::load(&manifest_file);
+        if reset_base(&settings.state_dir, &key, &watch.path, &hub_id)? {
+            manifest = sinkd_core::manifest::Manifest::default();
+        }
+        let rules = sinkd_core::Rules::load(&watch.path, &watch.ignore);
+        let local = sinkd_core::scan_with(&watch.path, &rules);
+        let hub = tree_map(&hub_files);
+        if !force
+            && local.files == manifest.files
+            && hub == manifest.files
+            && read_basis(&settings.state_dir, &key) == Some(head)
+        {
+            return Ok(());
+        }
+        let plan = plan_merge(&manifest.files, &local.files, &hub);
+        let aside = settings.state_dir.join("merge-aside").join(&key);
+        let _ = std::fs::remove_dir_all(&aside);
+        apply_before_pull(&watch.path, &aside, &plan)?;
         pull(
-            session, rpc, settings, client_id, secret, watch, false, true, applying, live, paused,
+            session, rpc, settings, client_id, secret, watch, true, false, applying, live, paused,
         )
         .await?;
-    }
-    let still_dirty = !sinkd_core::dirty_with(
-        &watch.path,
-        &sinkd_core::manifest::load(&manifest_file),
-        &rules,
-    )
-    .is_empty();
-    if !force && !was_dirty && !still_dirty {
+        apply_after_pull(&watch.path, &aside, &plan)?;
+        let _ = std::fs::remove_dir_all(&aside);
+        let merged = sinkd_core::scan_with(&watch.path, &rules);
+        let (next_head, next_id, next_hub) =
+            fetch_tree(session, rpc, client_id, secret, watch).await?;
+        if next_id != hub_id {
+            continue;
+        }
+        let next_map = tree_map(&next_hub);
+        if merged.files == next_map {
+            write_basis(&settings.state_dir, &key, next_head)?;
+        } else {
+            match push_tree(
+                session, rpc, settings, client_id, secret, watch, next_head, applying, live,
+            )
+            .await?
+            {
+                PushResult::Behind => continue,
+                PushResult::Ok { head } => {
+                    write_basis(&settings.state_dir, &key, head)?;
+                }
+            }
+        }
+        let (_, final_id, final_hub) = fetch_tree(session, rpc, client_id, secret, watch).await?;
+        if final_id != hub_id {
+            continue;
+        }
+        let synced = agreed(
+            &sinkd_core::scan_with(&watch.path, &rules).files,
+            &tree_map(&final_hub),
+        );
+        sinkd_core::manifest::store(&manifest_file, &synced)?;
+        remember_base(&settings.state_dir, &key, &watch.path, &hub_id)?;
         return Ok(());
     }
-    let basis = read_basis(&settings.state_dir, &key).unwrap_or(0);
+    Err("hub kept changing during sync".into())
+}
+
+enum PushResult {
+    Ok { head: u64 },
+    Behind,
+}
+
+async fn fetch_tree(
+    session: &zenoh::Session,
+    rpc: &str,
+    client_id: &str,
+    secret: &[u8; 32],
+    watch: &Watch,
+) -> Result<(u64, String, Vec<TreeFile>), String> {
+    let request = Request {
+        version: VERSION,
+        client_id: client_id.to_string(),
+        secret: *secret,
+        body: Body::Tree {
+            name: watch.typed.clone(),
+            path: watch.path.display().to_string(),
+        },
+    };
+    match rpc_call(session, rpc, &request).await? {
+        Reply::Tree { head, id, files } => Ok((head, id, files)),
+        Reply::Failed { message } => Err(message),
+        _ => Err("unexpected reply on tree".into()),
+    }
+}
+
+async fn push_tree(
+    session: &zenoh::Session,
+    rpc: &str,
+    settings: &ClientSettings,
+    client_id: &str,
+    secret: &[u8; 32],
+    watch: &Watch,
+    basis: u64,
+    applying: &AtomicBool,
+    live: &Arc<status::Live>,
+) -> Result<PushResult, String> {
     let request = Request {
         version: VERSION,
         client_id: client_id.to_string(),
         secret: *secret,
         body: Body::Push {
-            anchor_id: anchor_id(&watch.path.to_string_lossy()),
+            name: watch.typed.clone(),
             path: watch.path.display().to_string(),
-            user: user_name(),
-            share: watch.share,
             basis,
             ignore: watch.ignore.clone(),
         },
@@ -453,46 +712,256 @@ async fn sync_anchor(
                 live,
             )
             .await?;
-            write_basis(&settings.state_dir, &key, head.saturating_add(1))?;
-            let scanned = sinkd_core::scan_with(
-                &watch.path,
-                &sinkd_core::Rules::load(&watch.path, &watch.ignore),
-            );
-            sinkd_core::manifest::store(&manifest_path(&settings.state_dir, &key), &scanned)?;
-            Ok(())
+            Ok(PushResult::Ok {
+                head: head.saturating_add(1),
+            })
         }
-        Reply::Behind { head } => {
-            log::info!(
-                "{} is behind {head}; keeping local edits aside",
-                watch.path.display()
-            );
-            let manifest = sinkd_core::manifest::load(&manifest_path(&settings.state_dir, &key));
-            let dirty = sinkd_core::dirty_with(
-                &watch.path,
-                &manifest,
-                &sinkd_core::Rules::load(&watch.path, &watch.ignore),
-            );
-            let saved = preserve(
-                &watch.path,
-                &dirty,
-                &hostname(),
-                &settings.state_dir.join("conflicts").join(&key),
-            )?;
-            for path in &saved {
-                log::warn!("kept {}", path.display());
-            }
-            pull(
-                session, rpc, settings, client_id, secret, watch, true, false, applying, live,
-                paused,
-            )
-            .await?;
-            Ok(())
-        }
+        Reply::Behind { .. } => Ok(PushResult::Behind),
         Reply::Failed { message } => Err(message),
-        Reply::Ok | Reply::Anchors(_) | Reply::Listing { .. } => {
-            Err("unexpected reply on sync".into())
+        _ => Err("unexpected reply on sync".into()),
+    }
+}
+
+fn tree_map(files: &[TreeFile]) -> std::collections::BTreeMap<String, FileMeta> {
+    files
+        .iter()
+        .map(|file| {
+            (
+                file.path.clone(),
+                FileMeta {
+                    size: file.size,
+                    mtime: file.mtime,
+                },
+            )
+        })
+        .collect()
+}
+
+fn plan_merge(
+    base: &std::collections::BTreeMap<String, FileMeta>,
+    local: &std::collections::BTreeMap<String, FileMeta>,
+    hub: &std::collections::BTreeMap<String, FileMeta>,
+) -> Vec<(String, Decision)> {
+    let mut paths: Vec<String> = base
+        .keys()
+        .chain(local.keys())
+        .chain(hub.keys())
+        .cloned()
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut plan = Vec::new();
+    for path in paths {
+        if case_shadow(&path, local) || case_shadow(&path, hub) {
+            continue;
+        }
+        let decision = sinkd_core::decide(
+            base.get(&path).copied(),
+            local.get(&path).copied(),
+            hub.get(&path).copied(),
+        );
+        if decision != Decision::Keep {
+            plan.push((path, decision));
         }
     }
+    plan
+}
+
+/// A missing name is not a delete when the other spelling is present.
+fn case_shadow(path: &str, side: &std::collections::BTreeMap<String, FileMeta>) -> bool {
+    if side.contains_key(path) {
+        return false;
+    }
+    let fold = path.to_lowercase();
+    side.keys().any(|other| other.to_lowercase() == fold)
+}
+
+fn apply_before_pull(
+    root: &Path,
+    aside: &Path,
+    plan: &[(String, Decision)],
+) -> Result<(), String> {
+    for (path, decision) in plan {
+        match decision {
+            Decision::TakeLocal | Decision::Conflict { keep_local: true } => {
+                stash(root, aside, path)?;
+            }
+            Decision::Conflict { keep_local: false } => {
+                save_conflict(root, path)?;
+            }
+            Decision::TakeHub | Decision::Keep => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_after_pull(
+    root: &Path,
+    aside: &Path,
+    plan: &[(String, Decision)],
+) -> Result<(), String> {
+    for (path, decision) in plan {
+        if matches!(decision, Decision::Conflict { keep_local: true })
+            && !same_bytes(&root.join(path), &aside.join(path))
+        {
+            save_conflict(root, path)?;
+        }
+        if matches!(decision, Decision::Conflict { keep_local: false }) {
+            drop_same_conflict(root, path);
+        }
+        if matches!(
+            decision,
+            Decision::TakeLocal | Decision::Conflict { keep_local: true }
+        ) {
+            restore(root, aside, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn same_bytes(left: &Path, right: &Path) -> bool {
+    match (std::fs::read(left), std::fs::read(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn drop_same_conflict(root: &Path, rel: &str) {
+    let live = root.join(rel);
+    let Some(saved) = latest_conflict(root, rel) else {
+        return;
+    };
+    if same_bytes(&live, &saved) {
+        let _ = std::fs::remove_file(saved);
+    }
+}
+
+fn latest_conflict(root: &Path, rel: &str) -> Option<PathBuf> {
+    let anchor = root
+        .file_name()
+        .map_or_else(|| "anchor".into(), |name| name.to_string_lossy().into_owned());
+    let parent = Path::new(rel).parent().unwrap_or(Path::new(""));
+    let dir = expand("~/sinkd/_conflicts_").join(anchor).join(parent);
+    let prefix = Path::new(rel)
+        .file_name()
+        .map(|name| format!("{}.sinkd-conflict-", name.to_string_lossy()))?;
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+fn stash(root: &Path, aside: &Path, rel: &str) -> Result<(), String> {
+    let src = root.join(rel);
+    if !src.exists() {
+        return Ok(());
+    }
+    let dest = aside.join(rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&src, &dest).or_else(|_| {
+        std::fs::copy(&src, &dest)
+            .map(|_| ())
+            .and_then(|()| std::fs::remove_file(&src))
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn restore(root: &Path, aside: &Path, rel: &str) -> Result<(), String> {
+    let src = aside.join(rel);
+    if !src.exists() {
+        let dest = root.join(rel);
+        if dest.exists() {
+            std::fs::remove_file(&dest).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let dest = root.join(rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&src, &dest).map_err(|e| e.to_string())
+}
+
+fn save_conflict(root: &Path, rel: &str) -> Result<(), String> {
+    let src = root.join(rel);
+    if !src.is_file() {
+        return Ok(());
+    }
+    let anchor = root
+        .file_name()
+        .map_or_else(|| "anchor".into(), |name| name.to_string_lossy().into_owned());
+    let dest_root = expand("~/sinkd/_conflicts_").join(anchor);
+    let name = Path::new(rel)
+        .file_name()
+        .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
+    let parent = Path::new(rel).parent().unwrap_or(Path::new(""));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dest = dest_root
+        .join(parent)
+        .join(sinkd_core::conflict_name(&name, &hostname(), now));
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    }
+    std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+    log::warn!("kept {}", dest.display());
+    Ok(())
+}
+
+fn reset_base(state: &Path, key: &str, root: &Path, hub_id: &str) -> Result<bool, String> {
+    let id_path = state.join("anchor-id").join(key);
+    let root_path = state.join("anchor-root").join(key);
+    let old_id = std::fs::read_to_string(&id_path).unwrap_or_default();
+    let old_root = std::fs::read_to_string(&root_path).unwrap_or_default();
+    let now_root = root_stamp(root)?;
+    let reset = (!old_id.trim().is_empty() && old_id.trim() != hub_id)
+        || (!old_root.trim().is_empty() && old_root.trim() != now_root);
+    if reset {
+        log::warn!("{} changed identity; merging both copies", root.display());
+    }
+    Ok(reset)
+}
+
+fn remember_base(state: &Path, key: &str, root: &Path, hub_id: &str) -> Result<(), String> {
+    sinkd_core::atomic_write(&state.join("anchor-id").join(key), hub_id.as_bytes())?;
+    sinkd_core::atomic_write(
+        &state.join("anchor-root").join(key),
+        root_stamp(root)?.as_bytes(),
+    )
+}
+
+fn root_stamp(root: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+fn agreed(
+    local: &std::collections::BTreeMap<String, FileMeta>,
+    hub: &std::collections::BTreeMap<String, FileMeta>,
+) -> sinkd_core::Manifest {
+    let mut files = std::collections::BTreeMap::new();
+    for (path, meta) in local {
+        if hub.get(path) == Some(meta) {
+            files.insert(path.clone(), *meta);
+        }
+    }
+    sinkd_core::Manifest { files }
 }
 
 async fn pull(
@@ -516,10 +985,8 @@ async fn pull(
         client_id: client_id.to_string(),
         secret: *secret,
         body: Body::Pull {
-            anchor_id: anchor_id(&watch.path.to_string_lossy()),
+            name: watch.typed.clone(),
             path: watch.path.display().to_string(),
-            user: user_name(),
-            share: watch.share,
             delete,
             update_only,
             ignore: watch.ignore.clone(),
@@ -529,7 +996,7 @@ async fn pull(
         Reply::Granted {
             data_port,
             token,
-            head,
+            head: _,
             client_sends,
             delete,
             update_only,
@@ -547,22 +1014,11 @@ async fn pull(
                 live,
             )
             .await?;
-            let key = key_of(watch);
-            // update_only leaves hub deletes on disk. Keep an existing basis so
-            // the next push still looks behind. A first pull has no basis yet.
-            if !update_only || read_basis(&settings.state_dir, &key).is_none() {
-                write_basis(&settings.state_dir, &key, head)?;
-            }
-            let scanned = sinkd_core::scan_with(
-                &watch.path,
-                &sinkd_core::Rules::load(&watch.path, &watch.ignore),
-            );
-            sinkd_core::manifest::store(&manifest_path(&settings.state_dir, &key), &scanned)?;
             Ok(())
         }
         Reply::Behind { head } => Err(format!("unexpected behind {head} on pull")),
         Reply::Failed { message } => Err(message),
-        Reply::Ok | Reply::Anchors(_) | Reply::Listing { .. } => {
+        Reply::Ok | Reply::Anchors(_) | Reply::Listing { .. } | Reply::Tree { .. } => {
             Err("unexpected reply on sync".into())
         }
     }
@@ -635,6 +1091,7 @@ fn prepare(watches: &[Watch], config: &Path) -> Result<Vec<Watch>, String> {
             .map_err(|e| anchor_io_err(&watch.path, e, config))?;
         out.push(Watch {
             path,
+            typed: watch.typed.clone(),
             share: watch.share,
             ignore: watch.ignore.clone(),
         });
@@ -673,9 +1130,8 @@ async fn report_watch(
     let anchors = watches
         .iter()
         .map(|watch| WatchAnchor {
-            anchor_id: anchor_id(&watch.path.to_string_lossy()),
+            name: watch.typed.clone(),
             path: watch.path.display().to_string(),
-            share: watch.share,
         })
         .collect();
     let request = Request {
@@ -684,7 +1140,6 @@ async fn report_watch(
         secret: *secret,
         body: Body::Watch {
             host: hostname(),
-            user: user_name(),
             anchors,
         },
     };
@@ -711,7 +1166,10 @@ pub(crate) async fn rpc_call(
     decode(&sample.payload().to_bytes())
 }
 
-async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
+async fn read_frame<S>(sock: &mut S) -> Result<Vec<u8>, String>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut len_buf = [0u8; 4];
     timeout(Duration::from_secs(60), sock.read_exact(&mut len_buf))
         .await
@@ -729,7 +1187,10 @@ async fn read_frame(sock: &mut TcpStream) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-async fn write_frame(sock: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+async fn write_frame<S>(sock: &mut S, bytes: &[u8]) -> Result<(), String>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let len = u32::try_from(bytes.len()).map_err(|_| "frame too large".to_string())?;
     sock.write_all(&len.to_be_bytes())
         .await

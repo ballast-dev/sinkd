@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -15,19 +15,16 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Body {
     Push {
-        anchor_id: String,
+        /// Typed anchor path, such as `~/notes` or `/etc/something`.
+        name: String,
         path: String,
-        user: String,
-        share: bool,
         basis: u64,
         #[serde(default)]
         ignore: Vec<String>,
     },
     Pull {
-        anchor_id: String,
+        name: String,
         path: String,
-        user: String,
-        share: bool,
         delete: bool,
         update_only: bool,
         #[serde(default)]
@@ -46,23 +43,24 @@ pub enum Body {
     /// Full set of folders this device syncs. Replaces the previous set.
     Watch {
         host: String,
-        user: String,
         anchors: Vec<WatchAnchor>,
     },
     /// This device stopped watching one folder. `delete` asks to remove the hub copy.
     Drop {
-        anchor_id: String,
-        user: String,
-        share: bool,
+        name: String,
         delete: bool,
+    },
+    /// File list for a three-way merge. Creates the anchor if it is new.
+    Tree {
+        name: String,
+        path: String,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchAnchor {
-    pub anchor_id: String,
+    pub name: String,
     pub path: String,
-    pub share: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +87,18 @@ pub enum Reply {
         entries: Vec<EntryInfo>,
     },
     Ok,
+    Tree {
+        head: u64,
+        id: String,
+        files: Vec<TreeFile>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeFile {
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,10 +164,8 @@ mod tests {
             client_id: "abc".to_string(),
             secret: [7; 32],
             body: Body::Push {
-                anchor_id: "ff".to_string(),
+                name: "~/notes".to_string(),
                 path: "/data".to_string(),
-                user: "tony".to_string(),
-                share: false,
                 basis: 3,
                 ignore: vec!["skip/".to_string()],
             },
@@ -175,11 +183,9 @@ mod tests {
             secret: [7; 32],
             body: Body::Watch {
                 host: "macbook".to_string(),
-                user: "tony".to_string(),
                 anchors: vec![WatchAnchor {
-                    anchor_id: "ff".to_string(),
+                    name: "~/notes".to_string(),
                     path: "/data".to_string(),
-                    share: false,
                 }],
             },
         };
@@ -192,9 +198,7 @@ mod tests {
             client_id: "abc".to_string(),
             secret: [7; 32],
             body: Body::Drop {
-                anchor_id: "ff".to_string(),
-                user: "tony".to_string(),
-                share: false,
+                name: "~/notes".to_string(),
                 delete: true,
             },
         };
@@ -205,6 +209,16 @@ mod tests {
             decode::<Reply>(&encode(&Reply::Ok).unwrap()).unwrap(),
             Reply::Ok
         );
+        let tree = Reply::Tree {
+            head: 2,
+            id: "abc".into(),
+            files: vec![TreeFile {
+                path: "note.txt".into(),
+                size: 3,
+                mtime: 9,
+            }],
+        };
+        assert_eq!(decode::<Reply>(&encode(&tree).unwrap()).unwrap(), tree);
     }
 
     #[test]
