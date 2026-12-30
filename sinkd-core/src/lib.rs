@@ -19,19 +19,19 @@ pub use auth::{
     load_peers, remove_peer, save_client_bundle, save_peer, secrets_eq, ClientBundle,
     ServerIdentity,
 };
-pub use control::{
-    control_sockets, notify, request, serve, socket_path, status_json,
-};
+pub use control::{control_sockets, notify, request, serve, socket_path, status_json};
 pub use draft::{
     client_config_path, load_client_draft, parse_client_draft, render_client_draft,
     save_client_draft, AnchorDraft, ClientDraft,
 };
 pub use ignore::Rules;
-pub use manifest::{conflict_name, dirty, dirty_with, preserve, scan, scan_with, FileMeta, Manifest};
+pub use manifest::{
+    conflict_name, dirty, dirty_with, preserve, scan, scan_with, FileMeta, Manifest,
+};
 pub use merge::{decide, Decision};
 pub use paths::{
-    anchor_id, anchor_key, bare_host, config_dir, expand, hex_encode, host_port, hostname, hub_name,
-    random_bytes, runtime_dir, sanitize, state_dir, user_name,
+    anchor_id, anchor_key, bare_host, config_dir, expand, hex_encode, host_port, hostname,
+    hub_name, random_bytes, runtime_dir, sanitize, state_dir, user_name,
 };
 pub use session::{open_session, Role};
 
@@ -71,6 +71,7 @@ pub struct ClientSettings {
     pub pair_port: u16,
     pub watches: Vec<Watch>,
     pub config_file: PathBuf,
+    pub encryption: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -103,6 +104,7 @@ struct ClientFile {
     pair_port: Option<u16>,
     anchors: Option<Vec<AnchorSpec>>,
     shares: Option<Vec<String>>,
+    encryption: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -183,7 +185,11 @@ pub fn load_client(
             "no server set; pass --server, set it in client.toml, or run `sinkd pair <host>`"
                 .to_string()
         })?;
-    if file.shares.as_ref().is_some_and(|shares| !shares.is_empty()) {
+    if file
+        .shares
+        .as_ref()
+        .is_some_and(|shares| !shares.is_empty())
+    {
         log::warn!("shares in client.toml are ignored; per-user shares come later");
     }
     let watches = if over.anchors.is_empty() {
@@ -211,6 +217,7 @@ pub fn load_client(
         pair_port: over.pair_port.or(file.pair_port).unwrap_or(7449),
         watches,
         config_file: path,
+        encryption: file.encryption.unwrap_or(false),
     })
 }
 

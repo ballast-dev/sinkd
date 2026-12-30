@@ -17,7 +17,7 @@ use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
     Request, TreeFile, WatchAnchor, VERSION,
 };
-use sinkd_reflect::{sync_socket, Opts, Side};
+use sinkd_reflect::{sync_socket_keyed, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex, OwnedMutexGuard};
@@ -67,6 +67,7 @@ struct Permit {
     anchor_key: String,
     client_id: String,
     kind: JobKind,
+    key: Option<[u8; 16]>,
     guard: OwnedMutexGuard<()>,
 }
 
@@ -460,6 +461,7 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
             path,
             basis,
             ignore,
+            encryption,
         } => {
             grant(
                 hub,
@@ -472,6 +474,7 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
                 true,
                 true,
                 false,
+                *encryption,
             )
             .await
         }
@@ -481,6 +484,7 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
             delete,
             update_only,
             ignore,
+            encryption,
         } => {
             grant(
                 hub,
@@ -493,14 +497,17 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
                 false,
                 *delete,
                 *update_only,
+                *encryption,
             )
             .await
         }
         Body::Anchors => list_anchors(hub, &request).await,
         Body::List { anchor_key, dir } => list_dir(hub, &request, anchor_key, dir).await,
-        Body::Get { anchor_key, path } => {
-            get_grant(hub, data_port, &request, anchor_key, path).await
-        }
+        Body::Get {
+            anchor_key,
+            path,
+            encryption,
+        } => get_grant(hub, data_port, &request, anchor_key, path, *encryption).await,
         Body::Watch { host, anchors } => set_watch(hub, &request, host, anchors).await,
         Body::Drop { name, delete } => drop_watch(hub, &request, name, *delete).await,
         Body::Tree { name, path } => tree(hub, &request, name, path).await,
@@ -519,6 +526,7 @@ async fn grant(
     client_sends: bool,
     delete: bool,
     update_only: bool,
+    encryption: bool,
 ) -> Reply {
     let user = {
         let mut locked = hub.lock().await;
@@ -577,6 +585,18 @@ async fn grant(
             message: "token entropy failed".into(),
         };
     };
+    let key_bytes = if encryption {
+        match random_bytes::<16>() {
+            Ok(key) => Some(key),
+            Err(_) => {
+                return Reply::Failed {
+                    message: "key entropy failed".into(),
+                };
+            }
+        }
+    } else {
+        None
+    };
     locked.permits.insert(
         token,
         Permit {
@@ -589,6 +609,7 @@ async fn grant(
                 update_only,
                 ignore,
             },
+            key: key_bytes,
             guard,
         },
     );
@@ -608,6 +629,7 @@ async fn grant(
         delete,
         update_only,
         dir: false,
+        key: key_bytes,
     }
 }
 
@@ -848,6 +870,7 @@ async fn get_grant(
     request: &Request,
     anchor_key: &str,
     path: &str,
+    encryption: bool,
 ) -> Reply {
     let rel = match safe_rel(path) {
         Ok(rel) if !rel.as_os_str().is_empty() => rel,
@@ -900,6 +923,18 @@ async fn get_grant(
             message: "token entropy failed".into(),
         };
     };
+    let key_bytes = if encryption {
+        match random_bytes::<16>() {
+            Ok(key) => Some(key),
+            Err(_) => {
+                return Reply::Failed {
+                    message: "key entropy failed".into(),
+                };
+            }
+        }
+    } else {
+        None
+    };
     locked.permits.insert(
         token,
         Permit {
@@ -912,6 +947,7 @@ async fn get_grant(
                 update_only: false,
                 ignore: Vec::new(),
             },
+            key: key_bytes,
             guard,
         },
     );
@@ -931,6 +967,7 @@ async fn get_grant(
         delete: false,
         update_only: false,
         dir: is_dir,
+        key: key_bytes,
     }
 }
 
@@ -958,6 +995,7 @@ async fn handle_data(
         anchor_key,
         client_id,
         kind,
+        key,
         guard,
     } = permit;
     let JobKind::Reflect {
@@ -976,10 +1014,11 @@ async fn handle_data(
         update_only,
     };
     let rules = Rules::load(&dir, &ignore);
-    let stats =
-        tokio::task::spawn_blocking(move || sync_socket(&std_sock, side, &dir, opts, rules, None))
-            .await
-            .map_err(|e| e.to_string())??;
+    let stats = tokio::task::spawn_blocking(move || {
+        sync_socket_keyed(&std_sock, side, &dir, opts, rules, None, None, key, true)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     log::info!(
         "{anchor_key}: files={} bytes={} deleted={}",
         stats.files,
@@ -1049,12 +1088,7 @@ async fn set_watch(
     Reply::Ok
 }
 
-async fn drop_watch(
-    hub: &SharedHub,
-    request: &Request,
-    name: &str,
-    delete: bool,
-) -> Reply {
+async fn drop_watch(hub: &SharedHub, request: &Request, name: &str, delete: bool) -> Reply {
     let mut locked = hub.lock().await;
     let user = match auth(&mut locked, request) {
         Ok(user) => user,
@@ -1150,9 +1184,7 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let store: AnchorStore = toml::from_str(&text).map_err(|e| e.to_string())?;
     if store.format != 1 {
-        return Err(
-            "hub data has no format version; this release needs a fresh sync root".into(),
-        );
+        return Err("hub data has no format version; this release needs a fresh sync root".into());
     }
     Ok(store
         .anchors

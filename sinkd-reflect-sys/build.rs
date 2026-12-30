@@ -98,6 +98,10 @@ fn bindgen_header(header: &std::path::Path, includes: &[PathBuf]) {
         header_text.contains("deleted_files"),
         "reflect.h predates libreflect 0.2.5; sinkd needs fd delete and job-local filters",
     );
+    assert!(
+        header_text.contains("reflect_aegis_open"),
+        "reflect.h has no reflect_aegis_open; sinkd needs the AEGIS transfer seal",
+    );
     let mut builder = bindgen::Builder::default()
         .header(header.to_string_lossy())
         .allowlist_function("reflect_.*")

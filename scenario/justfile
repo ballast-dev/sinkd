@@ -8,7 +8,7 @@ local:
     cargo build -p sinkd -p sinkd-srv --manifest-path {{source_directory()}}/../Cargo.toml --target {{host}}
     cargo test --manifest-path {{source_directory()}}/../Cargo.toml --workspace --exclude sinkd-ui --target {{host}}
 
-# Alpine containers: pair, push, fan-out, admin browse, delete, conflict, late joiner, restart, share, ignore, ssh.
-docker:
+# Alpine containers. Pass case names to run a subset: just scenario docker sync cli
+docker *cases:
     just -f {{source_directory()}}/../justfile docker build
-    bash {{source_directory()}}/docker/run.sh
+    bash {{source_directory()}}/docker/run.sh {{cases}}

@@ -1,253 +1,40 @@
 #!/bin/bash
 # Sync checks against the Alpine containers. Build the image first (just docker build).
+#   bash run.sh           # every case
+#   bash run.sh sync cli  # named cases
 set -euo pipefail
 cd "$(dirname "$0")"
-
-compose() { docker compose "$@"; }
+# shellcheck source=lib.sh
+source ./lib.sh
 
 cleanup() {
     status=$?
     if [[ "$status" -ne 0 ]]; then
-        compose --profile carol logs || true
+        compose --profile carol --profile laptop --profile sam logs || true
     fi
-    compose --profile carol down -v || true
+    compose --profile carol --profile laptop --profile sam down -v || true
     exit "$status"
 }
 trap cleanup EXIT
 
-wait_log() {
-    local svc=$1 needle=$2 since=${3:-}
-    local i args=()
-    if [[ -n "$since" ]]; then
-        args+=(--since "$since")
-    fi
-    for i in $(seq 1 60); do
-        if compose logs ${args[@]+"${args[@]}"} "$svc" 2>&1 | grep -q "$needle"; then
-            return 0
-        fi
-        sleep 0.5
-    done
-    echo "timed out waiting for '$needle' on $svc" >&2
-    exit 1
-}
-
-# Succeeds when any file named $2 under $3 on service $1 contains $4.
-wait_has() {
-    local svc=$1 name=$2 root=$3 needle=$4 tries=${5:-40}
-    local i
-    for i in $(seq 1 "$tries"); do
-        if compose exec -T -e NAME="$name" -e ROOT="$root" -e NEEDLE="$needle" "$svc" \
-            sh -c 'find "$ROOT" -name "$NAME" -type f -exec grep -F -l -- "$NEEDLE" {} + 2>/dev/null | grep -q .'; then
-            return 0
-        fi
-        sleep 0.5
-    done
-    echo "timed out waiting for $root/$name containing '$needle' on $svc" >&2
-    exit 1
-}
-
-wait_gone() {
-    local svc=$1 name=$2 root=$3
-    local i
-    for i in $(seq 1 40); do
-        if compose exec -T -e NAME="$name" -e ROOT="$root" "$svc" \
-            sh -c 'test -z "$(find "$ROOT" -name "$NAME" -type f | head -n1)"'; then
-            return 0
-        fi
-        sleep 0.5
-    done
-    echo "timed out waiting for $name to leave $root on $svc" >&2
-    exit 1
-}
-
-# Fails when a file named $2 exists under $3 on service $1.
-assert_absent() {
-    local svc=$1 name=$2 root=$3
-    if compose exec -T -e NAME="$name" -e ROOT="$root" "$svc" \
-        sh -c 'test -n "$(find "$ROOT" -name "$NAME" -type f | head -n1)"'; then
-        echo "$name should not be under $root on $svc" >&2
-        exit 1
-    fi
-}
+cases=("$@")
+if [[ ${#cases[@]} -eq 0 ]]; then
+    cases=(pair sync admin homes accounts cli wipe encrypt ssh)
+fi
 
 compose up -d --build server alice bob
 wait_log server "zenoh tls"
 wait_log alice "watching"
 wait_log bob "watching"
 
-echo "pair: wrong code is rejected"
-fp=$(compose exec -T server cat /var/lib/sinkd-srv/fingerprint | tr -d '\n')
-if compose run --rm --no-deps -e SINKD_PASSWORD=password1 --entrypoint sinkd alice \
-    --state-dir /tmp/bad pair server --code 000000 --pair-port 7449 --user tony --fingerprint "$fp"; then
-    echo "wrong pair code was accepted" >&2
-    exit 1
-fi
-
-echo "push"
-compose exec -T alice sh -c 'echo hello > /home/tony/sync/a.txt'
-wait_has server a.txt /data hello
-
-echo "fan-out"
-wait_has bob a.txt /home/tony/sync hello
-
-echo "admin browse"
-curl -sf http://127.0.0.1:17450/ | grep -q sinkd
-curl -sf http://127.0.0.1:17450/api/session | grep -q '"authed":false'
-if curl -sf -o /dev/null http://127.0.0.1:17450/api/dashboard; then
-    echo "admin dashboard was open without a session" >&2
-    exit 1
-fi
-curl -sf -c /tmp/sinkd-admin.cookie -H 'content-type: application/json' \
-    -d '{"password":"password1"}' http://127.0.0.1:17450/api/login >/dev/null
-curl -sf -b /tmp/sinkd-admin.cookie -X POST http://127.0.0.1:17450/api/pair | grep -q '"code":'
-key=$(curl -sf -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard \
-    | python3 -c 'import json,sys; a=next(a for a in json.load(sys.stdin)["anchors"] if a["path"].endswith("/sync")); assert a["syncing"]; print(a["key"])')
-[[ -n "$key" ]]
-compose exec -T alice sh -c 'mkdir -p /home/tony/sync/pics && echo pic > /home/tony/sync/pics/note.txt'
-wait_has server note.txt /data pic
-curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files?path=$key" | grep -q a.txt
-curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files?path=$key" | grep -q pics
-curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files?path=$key/pics" | grep -q note.txt
-curl -sf -b /tmp/sinkd-admin.cookie "http://127.0.0.1:17450/api/files/raw?path=$key/a.txt" | grep -q hello
-compose exec -T alice sh -c 'echo png-preview > /home/tony/sync/shot.png'
-wait_has server shot.png /data png-preview
-curl -sf -D /tmp/sinkd-preview.hdr -o /tmp/sinkd-preview.png -b /tmp/sinkd-admin.cookie \
-    "http://127.0.0.1:17450/api/files/raw?path=$key/shot.png&inline=true"
-grep -qi 'content-type: image/png' /tmp/sinkd-preview.hdr
-if curl -sf -b /tmp/sinkd-admin.cookie \
-    "http://127.0.0.1:17450/api/files/raw?path=$key/a.txt&inline=true" >/dev/null; then
-    echo "inline preview accepted a text file" >&2
-    exit 1
-fi
-code=$(curl -s -o /tmp/sinkd-del.json -w '%{http_code}' -b /tmp/sinkd-admin.cookie \
-    -X DELETE "http://127.0.0.1:17450/api/anchors?key=$key")
-[[ "$code" == 400 ]]
-grep -q 'still syncing' /tmp/sinkd-del.json
-curl -sf -b /tmp/sinkd-admin.cookie -X POST http://127.0.0.1:17450/api/logout >/dev/null
-if curl -sf -o /dev/null -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard; then
-    echo "admin dashboard stayed open after logout" >&2
-    exit 1
-fi
-rm -f /tmp/sinkd-admin.cookie /tmp/sinkd-preview.hdr /tmp/sinkd-preview.png /tmp/sinkd-del.json
-
-echo "edit and delete"
-compose exec -T bob sh -c 'echo edited > /home/tony/sync/a.txt'
-wait_has server a.txt /data edited
-wait_has alice a.txt /home/tony/sync edited
-compose exec -T bob sh -c 'rm /home/tony/sync/a.txt'
-wait_gone server a.txt /data
-wait_gone alice a.txt /home/tony/sync
-
-echo "stale push"
-compose exec -T alice sh -c 'echo base > /home/tony/sync/c.txt'
-wait_has bob c.txt /home/tony/sync base
-compose pause bob
-compose exec -T alice sh -c 'echo alice-wins > /home/tony/sync/c.txt'
-wait_has server c.txt /data alice-wins
-printf 'bob-local\n' > /tmp/sinkd-bob-c.txt
-docker cp /tmp/sinkd-bob-c.txt "$(compose ps -q bob):/home/tony/sync/c.txt"
-rm -f /tmp/sinkd-bob-c.txt
-compose unpause bob
-# Bob was paused, so the write is seen by the 30s rescan, not the watcher.
-# Bob's edit is newer, so it stays and Alice's copy is saved.
-wait_has bob c.txt /home/tony/sync bob-local 100
-wait_has server c.txt /data bob-local 100
-found=0
-for _ in $(seq 1 100); do
-    if compose exec -T bob sh -c 'find /root/sinkd/_conflicts_ /home/tony/sinkd/_conflicts_ -type f 2>/dev/null | grep -q sinkd-conflict'; then
-        found=1
-        break
-    fi
-    sleep 0.5
-done
-[[ "$found" -eq 1 ]]
-
-echo "late joiner"
-compose exec -T alice sh -c 'echo from-hub > /home/tony/sync/from-hub.txt'
-wait_has server from-hub.txt /data from-hub
-compose --profile carol up -d carol
-wait_log carol "watching"
-compose exec -T carol sh -c 'echo carol > /home/tony/sync/carol-only.txt'
-wait_has carol from-hub.txt /home/tony/sync from-hub
-wait_has carol carol-only.txt /home/tony/sync carol
-wait_has server carol-only.txt /data carol
-
-echo "restart"
-compose exec -T alice sh -c 'echo after > /home/tony/sync/restart.txt'
-wait_has server restart.txt /data after
-before=$(compose exec -T server cat /data/.sinkd/anchors.toml)
-stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-compose restart server
-wait_log server "zenoh tls" "$stamp"
-after=$(compose exec -T server cat /data/.sinkd/anchors.toml)
-[[ "$before" == "$after" ]]
-curl -sf -c /tmp/sinkd-admin.cookie -H 'content-type: application/json' \
-    -d '{"password":"password1"}' http://127.0.0.1:17450/api/login >/dev/null
-curl -sf -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard >/dev/null
-rm -f /tmp/sinkd-admin.cookie
-compose exec -T alice sh -c 'echo after2 > /home/tony/sync/restart.txt'
-wait_has server restart.txt /data after2
-
-echo "ignore push"
-compose exec -T alice sh -c 'printf "build/\n!build/keep/\n" > /home/tony/sync/.gitignore'
-wait_has server .gitignore /data 'build/'
-wait_has bob .gitignore /home/tony/sync 'build/'
-compose exec -T alice sh -c 'cd /home/tony/sync && mkdir -p build/keep && echo x > build/x.txt && echo y > build/keep/y.txt'
-wait_has server y.txt /data y
-wait_has bob y.txt /home/tony/sync y
-assert_absent server x.txt /data
-assert_absent bob x.txt /home/tony/sync
-
-echo "pull delete keeps ignored"
-compose exec -T bob sh -c 'mkdir -p /home/tony/sync/build && echo bob > /home/tony/sync/build/bob.txt'
-compose exec -T alice sh -c 'echo t > /home/tony/sync/tracked.txt'
-wait_has bob tracked.txt /home/tony/sync t
-compose exec -T alice sh -c 'rm /home/tony/sync/tracked.txt'
-wait_gone bob tracked.txt /home/tony/sync
-wait_gone server tracked.txt /data
-compose exec -T bob grep -q bob /home/tony/sync/build/bob.txt
-assert_absent server bob.txt /data
-
-echo "hub concurrency"
-compose exec -T alice sh -c 'printf "sync_skip/\n" >> /home/tony/sync/.gitignore'
-wait_has server .gitignore /data 'sync_skip/'
-wait_has bob .gitignore /home/tony/sync 'sync_skip/'
-burst='mkdir -p /home/tony/sync/sync_skip
-for i in 1 2 3 4 5; do
-  echo h > /home/tony/sync/sync_skip/sync-hidden-$i.txt
-  echo s > /home/tony/sync/sync-sent-$i.txt
-done'
-compose exec -T alice sh -c "$burst"
-for i in 1 2 3 4 5; do
-    wait_has server "sync-sent-$i.txt" /data s
-    assert_absent server "sync-hidden-$i.txt" /data
-done
-
-if compose exec -T alice sh -c 'command -v reflect >/dev/null'; then
-    echo "ssh delete"
-    compose exec -T server /usr/sbin/sshd
-    compose exec -T alice sh -c 'mkdir -p /root/.ssh && test -f /root/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
-        printf "Host server\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n" > /root/.ssh/config'
-    pub=$(compose exec -T alice cat /root/.ssh/id_ed25519.pub)
-    compose exec -T -e PUB="$pub" server sh -c '
-        install -d -o tony -g tony -m 700 /home/tony/.ssh
-        echo "$PUB" > /home/tony/.ssh/authorized_keys
-        chown tony:tony /home/tony/.ssh/authorized_keys && chmod 600 /home/tony/.ssh/authorized_keys
-        install -d -o tony -g tony /home/tony/dst/build
-        echo extra > /home/tony/dst/extra.txt && echo remote > /home/tony/dst/build/remote.bin
-        chown -R tony:tony /home/tony/dst'
-    compose exec -T alice sh -c 'mkdir -p /tmp/ssh-src/build && cd /tmp/ssh-src \
-        && printf "build/\n" > .gitignore && echo keep > keep.txt && echo local > build/local.bin \
-        && sinkd ssh tony@server:/home/tony/dst/ --anchor /tmp/ssh-src --delete'
-    wait_has server keep.txt /home/tony/dst keep
-    wait_gone server extra.txt /home/tony/dst
-    assert_absent server local.bin /home/tony/dst
-    if ! compose exec -T server test -f /home/tony/dst/build/remote.bin; then
-        echo "sinkd ssh --delete removed a remote path the local .gitignore ignores" >&2
+for case in "${cases[@]}"; do
+    file="./cases/${case}.sh"
+    if [[ ! -f "$file" ]]; then
+        echo "unknown case $case" >&2
         exit 1
     fi
-else
-    echo "ssh delete: skipped, no reflect binary in the image (use just docker build)"
-fi
+    # shellcheck source=/dev/null
+    source "$file"
+done
 
 echo "scenarios passed"

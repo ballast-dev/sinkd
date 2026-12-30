@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -21,6 +21,8 @@ pub enum Body {
         basis: u64,
         #[serde(default)]
         ignore: Vec<String>,
+        #[serde(default)]
+        encryption: bool,
     },
     Pull {
         name: String,
@@ -29,6 +31,8 @@ pub enum Body {
         update_only: bool,
         #[serde(default)]
         ignore: Vec<String>,
+        #[serde(default)]
+        encryption: bool,
     },
     Anchors,
     List {
@@ -39,6 +43,8 @@ pub enum Body {
     Get {
         anchor_key: String,
         path: String,
+        #[serde(default)]
+        encryption: bool,
     },
     /// Full set of folders this device syncs. Replaces the previous set.
     Watch {
@@ -74,6 +80,8 @@ pub enum Reply {
         update_only: bool,
         /// Set for `Get` when `path` is a directory. Sync leaves it false.
         dir: bool,
+        /// Per-transfer AEGIS key. `None` leaves file bytes in the clear.
+        key: Option<[u8; 16]>,
     },
     Behind {
         head: u64,
@@ -168,6 +176,7 @@ mod tests {
                 path: "/data".to_string(),
                 basis: 3,
                 ignore: vec!["skip/".to_string()],
+                encryption: false,
             },
         };
         let bytes = encode(&req).expect("encode");

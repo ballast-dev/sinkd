@@ -390,11 +390,39 @@ pub fn sync_socket_with(
     progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
     cancel: Option<&Cancel>,
 ) -> Result<Stats, String> {
-    let in_fd = socket.as_raw_fd();
-    let out_fd = unsafe { libc::dup(in_fd) };
-    if out_fd < 0 {
-        return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
-    }
+    sync_socket_keyed(
+        socket, side, dir, options, rules, progress, cancel, None, false,
+    )
+}
+
+/// Same as [`sync_socket_with`], sealing the socket with AEGIS when `key` is set.
+/// `from_server` is true on the hub.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_socket_keyed(
+    socket: &std::net::TcpStream,
+    side: Side,
+    dir: &Path,
+    options: Opts,
+    rules: Rules,
+    progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    cancel: Option<&Cancel>,
+    key: Option<[u8; 16]>,
+    from_server: bool,
+) -> Result<Stats, String> {
+    let seal = match key {
+        Some(key) => Some(Seal::open(socket, key, from_server)?),
+        None => None,
+    };
+    let (in_fd, out_fd, close_out) = if let Some(seal) = &seal {
+        (seal.plain_in, seal.plain_out, false)
+    } else {
+        let in_fd = socket.as_raw_fd();
+        let out_fd = unsafe { libc::dup(in_fd) };
+        if out_fd < 0 {
+            return Err(format!("dup failed: {}", std::io::Error::last_os_error()));
+        }
+        (in_fd, out_fd, true)
+    };
     let result = (|| {
         let mut job = Job::open_fd(options, side, dir, in_fd, out_fd, rules)?;
         if let Some(progress) = progress {
@@ -409,8 +437,52 @@ pub fn sync_socket_with(
         }
         ran
     })();
-    unsafe { libc::close(out_fd) };
+    if close_out {
+        unsafe { libc::close(out_fd) };
+    }
+    drop(seal);
     result
+}
+
+struct Seal {
+    raw: sys::reflect_aegis,
+    plain_in: i32,
+    plain_out: i32,
+}
+
+impl Seal {
+    fn open(
+        socket: &std::net::TcpStream,
+        key: [u8; 16],
+        from_server: bool,
+    ) -> Result<Self, String> {
+        ensure_init()?;
+        let mut raw = sys::reflect_aegis { words: [0; 8] };
+        let mut plain_in = -1;
+        let mut plain_out = -1;
+        let result = unsafe {
+            sys::reflect_aegis_open(
+                &raw mut raw,
+                socket.as_raw_fd(),
+                key.as_ptr(),
+                i32::from(from_server),
+                &raw mut plain_in,
+                &raw mut plain_out,
+            )
+        };
+        explain(&result, &[OK])?;
+        Ok(Self {
+            raw,
+            plain_in,
+            plain_out,
+        })
+    }
+}
+
+impl Drop for Seal {
+    fn drop(&mut self) {
+        unsafe { sys::reflect_aegis_close(&raw mut self.raw) };
+    }
 }
 
 /// One-shot SSH transfer. `remote` is `user@host:/path`.
@@ -465,6 +537,118 @@ mod tests {
         drop(sock);
         let got = recv.join().unwrap().expect("receive");
         (sent, got)
+    }
+
+    #[test]
+    #[ignore = "loopback encryption cost; run with --ignored --nocapture"]
+    fn bench_seal_loopback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big");
+        fs::create_dir(&big).unwrap();
+        fs::write(big.join("blob.bin"), vec![7u8; 32 * 1024 * 1024]).unwrap();
+        let many = tmp.path().join("many");
+        fs::create_dir(&many).unwrap();
+        for i in 0..500 {
+            fs::write(many.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        }
+        for (label, src) in [("32MiB", big.as_path()), ("500 files", many.as_path())] {
+            let plain = time_sync(src, None);
+            let sealed = time_sync(src, Some([3u8; 16]));
+            let pct = if plain > 0.0 {
+                ((sealed - plain) / plain) * 100.0
+            } else {
+                0.0
+            };
+            println!("{label}: plain {plain:.3}s sealed {sealed:.3}s ({pct:.1}% )");
+        }
+    }
+
+    fn time_sync(src: &Path, key: Option<[u8; 16]>) -> f64 {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("out");
+        fs::create_dir(&dst).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = Opts::default();
+        let recv_dst = dst.clone();
+        let recv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sync_socket_keyed(
+                &sock,
+                Side::Receive,
+                &recv_dst,
+                opts,
+                Rules::default(),
+                None,
+                None,
+                key,
+                true,
+            )
+        });
+        let start = std::time::Instant::now();
+        let sock = TcpStream::connect(addr).unwrap();
+        sync_socket_keyed(
+            &sock,
+            Side::Send,
+            src,
+            opts,
+            Rules::default(),
+            None,
+            None,
+            key,
+            false,
+        )
+        .expect("send");
+        drop(sock);
+        recv.join().unwrap().expect("receive");
+        start.elapsed().as_secs_f64()
+    }
+
+    #[test]
+    fn sealed_fd_send_one_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("note.txt");
+        fs::write(&src, "secret-bytes").unwrap();
+        let dst = tmp.path().join("out");
+        fs::create_dir(&dst).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = Opts::default();
+        let recv_dst = dst.clone();
+        let key = [9u8; 16];
+        let recv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sync_socket_keyed(
+                &sock,
+                Side::Receive,
+                &recv_dst,
+                opts,
+                Rules::default(),
+                None,
+                None,
+                Some(key),
+                true,
+            )
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        sync_socket_keyed(
+            &sock,
+            Side::Send,
+            &src,
+            opts,
+            Rules::default(),
+            None,
+            None,
+            Some(key),
+            false,
+        )
+        .expect("send");
+        drop(sock);
+        recv.join().unwrap().expect("receive");
+        assert_eq!(
+            fs::read_to_string(dst.join("note.txt")).unwrap(),
+            "secret-bytes"
+        );
     }
 
     #[test]

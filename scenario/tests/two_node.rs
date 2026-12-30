@@ -384,6 +384,10 @@ impl Hub {
     /// Pairs a client named `name` with one anchor and its ignore list. Not started yet.
     /// Each client gets its own HOME so `~/…` anchors expand on that machine only.
     fn client(&self, name: &str, anchor: &Path, ignore: &[&str]) -> Client {
+        self.client_with(name, anchor, ignore, false)
+    }
+
+    fn client_with(&self, name: &str, anchor: &Path, ignore: &[&str], encryption: bool) -> Client {
         let home = self.dir(&format!("{name}-home"));
         let state = self.dir(&format!("{name}-state"));
         let run = self.dir(&format!("{name}-run"));
@@ -396,7 +400,7 @@ impl Hub {
         fs::write(
             &cfg,
             format!(
-                "zenoh_port = {}\npair_port = {}\n[[anchors]]\npath = \"{}\"\nignore = [{list}]\n",
+                "zenoh_port = {}\npair_port = {}\nencryption = {encryption}\n[[anchors]]\npath = \"{}\"\nignore = [{list}]\n",
                 self.zenoh,
                 self.pair,
                 anchor.to_string_lossy()
@@ -627,6 +631,20 @@ fn client_push_lands_on_server() {
     hub.wait("file did not arrive", &[&cli], || hub.has("hello.txt"));
     let found = find_file(&hub.sync, "hello.txt").unwrap();
     assert_eq!(fs::read_to_string(found).unwrap(), "hello-from-client\n");
+}
+
+#[test]
+fn encrypted_push_lands_on_server() {
+    let hub = Hub::start(17537, "525252");
+    let anchor = hub.dir("anchor");
+    let mut cli = hub.client_with("cli", &anchor, &[], true);
+    cli.start();
+    write(&anchor.join("secret.txt"), "sealed-payload\n");
+    hub.wait("encrypted file did not arrive", &[&cli], || {
+        hub.has("secret.txt")
+    });
+    let found = find_file(&hub.sync, "secret.txt").unwrap();
+    assert_eq!(fs::read_to_string(found).unwrap(), "sealed-payload\n");
 }
 
 #[test]

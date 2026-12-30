@@ -22,6 +22,7 @@ pub struct Draft {
     pub zenoh_port: String,
     pub pair_port: String,
     pub anchors: Vec<AnchorDraft>,
+    pub encryption: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +95,7 @@ fn from_core(draft: ClientDraft) -> Draft {
         server: draft.server,
         zenoh_port: draft.zenoh_port.map(|p| p.to_string()).unwrap_or_default(),
         pair_port: draft.pair_port.map(|p| p.to_string()).unwrap_or_default(),
+        encryption: draft.encryption,
         anchors: draft
             .anchors
             .into_iter()
@@ -110,6 +112,7 @@ fn to_core(draft: &Draft) -> Result<ClientDraft, String> {
         server: draft.server.clone(),
         zenoh_port: port(&draft.zenoh_port)?,
         pair_port: port(&draft.pair_port)?,
+        encryption: draft.encryption,
         anchors: draft
             .anchors
             .iter()

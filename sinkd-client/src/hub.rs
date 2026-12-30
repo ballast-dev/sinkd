@@ -1,11 +1,11 @@
 //! Typed hub browse and download. One Zenoh session, reused until `close`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sinkd_core::{load_client_bundle, open_session, ClientBundle, Role};
 use sinkd_proto::{rpc_key, AnchorInfo, Body, EntryInfo, Reply, Request, VERSION};
-use sinkd_reflect::{sync_socket_with, Cancel, Opts, Side, Stats};
+use sinkd_reflect::{sync_socket_keyed, Cancel, Opts, Side, Stats};
 
 use crate::{list_endpoint, place_download, rpc_call, staging_for};
 
@@ -20,6 +20,7 @@ pub struct HubClient {
     bundle: ClientBundle,
     server: String,
     rpc: String,
+    encryption: bool,
 }
 
 impl HubClient {
@@ -41,11 +42,16 @@ impl HubClient {
         )
         .await?;
         let rpc = rpc_key(&bundle.server_id);
+        let encryption = sinkd_core::load_client_draft(
+            &config.map_or_else(sinkd_core::client_config_path, PathBuf::from),
+        )
+        .is_ok_and(|draft| draft.encryption);
         Ok(Self {
             session,
             bundle,
             server,
             rpc,
+            encryption,
         })
     }
 
@@ -54,10 +60,7 @@ impl HubClient {
     }
 
     pub async fn drop_anchor(&self, name: String, delete: bool) -> Result<(), String> {
-        match self
-            .rpc(Body::Drop { name, delete })
-            .await?
-        {
+        match self.rpc(Body::Drop { name, delete }).await? {
             Reply::Ok => Ok(()),
             Reply::Failed { message } => Err(message),
             _ => Err("unexpected reply".into()),
@@ -97,19 +100,26 @@ impl HubClient {
         if out.exists() {
             return Err(format!("{} already exists", out.display()));
         }
-        let reply = self.rpc(Body::Get { anchor_key, path }).await?;
-        let (data_port, token, dir) = match reply {
+        let reply = self
+            .rpc(Body::Get {
+                anchor_key,
+                path,
+                encryption: self.encryption,
+            })
+            .await?;
+        let (data_port, token, dir, key) = match reply {
             Reply::Granted {
                 data_port,
                 token,
                 dir,
                 client_sends,
+                key,
                 ..
             } => {
                 if client_sends {
                     return Err("hub asked the client to send".into());
                 }
-                (data_port, token, dir)
+                (data_port, token, dir, key)
             }
             Reply::Failed { message } => return Err(message),
             _ => return Err("unexpected reply".into()),
@@ -129,7 +139,7 @@ impl HubClient {
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
                 std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
-                let stats = sync_socket_with(
+                let stats = sync_socket_keyed(
                     &sock,
                     Side::Receive,
                     &staging,
@@ -137,6 +147,8 @@ impl HubClient {
                     sinkd_core::Rules::default(),
                     Some(Box::new(progress)),
                     cancel.as_ref(),
+                    key,
+                    false,
                 )?;
                 place_download(&staging, &out, dir)?;
                 Ok(stats)

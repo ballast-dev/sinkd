@@ -12,6 +12,7 @@ pub struct ClientDraft {
     pub zenoh_port: Option<u16>,
     pub pair_port: Option<u16>,
     pub anchors: Vec<AnchorDraft>,
+    pub encryption: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -32,6 +33,8 @@ struct File {
     anchors: Option<Vec<AnchorSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shares: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encryption: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,9 +76,14 @@ pub fn parse_client_draft(text: &str) -> Result<ClientDraft, String> {
         zenoh_port: file.zenoh_port,
         pair_port: file.pair_port,
         anchors,
+        encryption: file.encryption.unwrap_or(false),
     })
     .inspect(|_draft| {
-        if file.shares.as_ref().is_some_and(|shares| !shares.is_empty()) {
+        if file
+            .shares
+            .as_ref()
+            .is_some_and(|shares| !shares.is_empty())
+        {
             log::warn!("shares in client.toml are ignored; per-user shares come later");
         }
     })
@@ -114,6 +122,7 @@ pub fn render_client_draft(draft: &ClientDraft) -> Result<String, String> {
             Some(anchors)
         },
         shares: None,
+        encryption: draft.encryption.then_some(true),
     };
     toml::to_string_pretty(&file).map_err(|e| e.to_string())
 }
@@ -141,7 +150,8 @@ mod tests {
         assert_eq!(draft.anchors[0].path, "/data");
         let again = parse_client_draft(&render_client_draft(&draft).unwrap()).unwrap();
         assert_eq!(again.anchors[0].path, "/data");
-        let table = parse_client_draft("[[anchors]]\npath = \"/notes\"\nexcludes = [\"old/\"]\n").unwrap();
+        let table =
+            parse_client_draft("[[anchors]]\npath = \"/notes\"\nexcludes = [\"old/\"]\n").unwrap();
         assert_eq!(table.anchors[0].ignore, ["old/"]);
     }
 }

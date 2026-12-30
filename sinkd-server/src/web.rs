@@ -531,7 +531,8 @@ async fn arm_pair(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Val
     } else {
         host
     };
-    let fingerprint = std::fs::read_to_string(web.state_dir.join("fingerprint")).unwrap_or_default();
+    let fingerprint =
+        std::fs::read_to_string(web.state_dir.join("fingerprint")).unwrap_or_default();
     let uri = format!(
         "sinkd://{host}:{}?code={code}&fp={}",
         web.pair_port,

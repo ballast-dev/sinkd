@@ -124,7 +124,11 @@ pub fn set_password(state: &Path, user: &str, password: &str) -> Result<(), Stri
     }
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let mut store = read_accounts(state)?;
-    let Some(account) = store.accounts.iter_mut().find(|account| account.user == user) else {
+    let Some(account) = store
+        .accounts
+        .iter_mut()
+        .find(|account| account.user == user)
+    else {
         return Err("no such user".into());
     };
     account.hash = hash_password(password)?;

@@ -2,9 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sinkd_core::{
-    client_config_path, expand, load_client_draft, save_client_draft, AnchorDraft,
-};
+use sinkd_core::{client_config_path, expand, load_client_draft, save_client_draft, AnchorDraft};
 
 use crate::hub::HubClient;
 
@@ -47,7 +45,11 @@ pub fn add_folder(
     let path = config_path(config);
     let typed = typed_path(raw);
     let mut draft = load_client_draft(&path)?;
-    if draft.anchors.iter().any(|anchor| same(&anchor.path, &typed)) {
+    if draft
+        .anchors
+        .iter()
+        .any(|anchor| same(&anchor.path, &typed))
+    {
         return Err(format!("{typed} is already synced on this device"));
     }
     refuse_overlap(&draft.anchors, &typed)?;

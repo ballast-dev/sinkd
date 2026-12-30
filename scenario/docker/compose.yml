@@ -23,6 +23,9 @@ services:
     environment:
       SINKD_ADMIN_PASSWORD: password1
     hostname: server
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
     ports:
       - "17450:7450"
     volumes:
@@ -33,13 +36,15 @@ services:
     image: sinkd-scenario
     environment:
       USER: tony
+      HOME: /home/tony
       SINKD_PASSWORD: password1
+      SINKD_RESCAN_SECS: "2"
+      SINKD_ENCRYPT: ${SINKD_ENCRYPT:-}
     hostname: alice
     depends_on:
       - server
     volumes:
       - alice-sync:/home/tony/sync
-      - alice-share:/srv/share
       - alice-state:/var/lib/sinkd
       - srv-state:/hub-state:ro
 
@@ -47,14 +52,49 @@ services:
     image: sinkd-scenario
     environment:
       USER: tony
+      HOME: /home/tony
       SINKD_PASSWORD: password1
+      SINKD_RESCAN_SECS: "2"
+      SINKD_ENCRYPT: ${SINKD_ENCRYPT:-}
     hostname: bob
     depends_on:
       - server
     volumes:
       - bob-sync:/home/tony/sync
-      - bob-share:/srv/share
       - bob-state:/var/lib/sinkd
+      - srv-state:/hub-state:ro
+
+  laptop:
+    profiles: ["laptop"]
+    image: sinkd-scenario
+    environment:
+      USER: tony
+      HOME: /Users/tony
+      SINKD_SYNC: /Users/tony/sync
+      SINKD_PASSWORD: password1
+      SINKD_RESCAN_SECS: "2"
+    hostname: laptop
+    depends_on:
+      - server
+    volumes:
+      - laptop-sync:/Users/tony/sync
+      - laptop-state:/var/lib/sinkd
+      - srv-state:/hub-state:ro
+
+  sam:
+    profiles: ["sam"]
+    image: sinkd-scenario
+    environment:
+      USER: sam
+      HOME: /home/sam
+      SINKD_PASSWORD: password1
+      SINKD_RESCAN_SECS: "2"
+    hostname: sam
+    depends_on:
+      - server
+    volumes:
+      - sam-sync:/home/sam/sync
+      - sam-state:/var/lib/sinkd
       - srv-state:/hub-state:ro
 
   carol:
@@ -62,13 +102,14 @@ services:
     image: sinkd-scenario
     environment:
       USER: tony
+      HOME: /home/tony
       SINKD_PASSWORD: password1
+      SINKD_RESCAN_SECS: "2"
     hostname: carol
     depends_on:
       - server
     volumes:
       - carol-sync:/home/tony/sync
-      - carol-share:/srv/share
       - carol-state:/var/lib/sinkd
       - srv-state:/hub-state:ro
 
@@ -76,11 +117,12 @@ volumes:
   srv-data:
   srv-state:
   alice-sync:
-  alice-share:
   alice-state:
   bob-sync:
-  bob-share:
   bob-state:
+  laptop-sync:
+  laptop-state:
+  sam-sync:
+  sam-state:
   carol-sync:
-  carol-share:
   carol-state:

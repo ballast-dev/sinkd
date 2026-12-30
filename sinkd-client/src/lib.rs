@@ -15,15 +15,15 @@ use notify::RecursiveMode;
 use notify_debouncer_full::new_debouncer;
 use sinkd_core::ClientSettings;
 use sinkd_core::{
-    anchor_key, config_dir, expand, hostname, load_client_bundle,
-    manifest_path, open_session, read_basis, remembered_host, save_client_bundle, serve,
-    socket_path, user_name, write_basis, Decision, FileMeta, Role, Watch,
+    anchor_key, config_dir, expand, hostname, load_client_bundle, manifest_path, open_session,
+    read_basis, remembered_host, save_client_bundle, serve, socket_path, user_name, write_basis,
+    Decision, FileMeta, Role, Watch,
 };
 use sinkd_proto::{
-    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, TreeFile, WatchAnchor,
-    VERSION,
+    decode, encode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, TreeFile,
+    WatchAnchor, VERSION,
 };
-use sinkd_reflect::{sync_socket, Opts, Side};
+use sinkd_reflect::{sync_socket_keyed, Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -131,7 +131,10 @@ pub async fn pair_with(
         .user
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(user_name);
-    let password = match req.password.or_else(|| std::env::var("SINKD_PASSWORD").ok()) {
+    let password = match req
+        .password
+        .or_else(|| std::env::var("SINKD_PASSWORD").ok())
+    {
         Some(password) if !password.is_empty() => password,
         _ if std::io::IsTerminal::is_terminal(&std::io::stdin()) => read_secret("password: ")?,
         _ => return Err("set SINKD_PASSWORD".into()),
@@ -177,7 +180,10 @@ pub async fn pair_with(
         .try_into()
         .map_err(|_| "server secret was not 32 bytes".to_string())?;
     std::fs::create_dir_all(state).map_err(|e| e.to_string())?;
-    sinkd_core::atomic_write(&state.join("id"), format!("{}\n", client_id.trim()).as_bytes())?;
+    sinkd_core::atomic_write(
+        &state.join("id"),
+        format!("{}\n", client_id.trim()).as_bytes(),
+    )?;
     sinkd_core::atomic_write(&state.join("user"), format!("{}\n", user.trim()).as_bytes())?;
     save_client_bundle(state, server_id.trim(), host, &ca, &cert, &key, &secret)?;
     ensure_default_anchor(None)?;
@@ -258,9 +264,16 @@ async fn pair_tls(
         .connect(name, tcp)
         .await
         .map_err(|e| format!("pair tls: {e}"))?;
-    let got = seen.lock().map_err(|_| "fingerprint lock".to_string())?.clone();
+    let got = seen
+        .lock()
+        .map_err(|_| "fingerprint lock".to_string())?
+        .clone();
     let want = fingerprint
-        .map(|text| text.chars().filter(char::is_ascii_hexdigit).collect::<String>())
+        .map(|text| {
+            text.chars()
+                .filter(char::is_ascii_hexdigit)
+                .collect::<String>()
+        })
         .filter(|text| !text.is_empty());
     if let Some(want) = want {
         if !got.eq_ignore_ascii_case(&want) {
@@ -436,7 +449,12 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
             }
         });
     }
-    let mut rescan = tokio::time::interval(Duration::from_secs(30));
+    let rescan_secs = std::env::var("SINKD_RESCAN_SECS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(30);
+    let mut rescan = tokio::time::interval(Duration::from_secs(rescan_secs));
     rescan.tick().await;
 
     if let Err(e) = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches).await {
@@ -628,8 +646,7 @@ async fn sync_anchor(
     let key = key_of(watch);
     let manifest_file = manifest_path(&settings.state_dir, &key);
     for _ in 0..5 {
-        let (head, hub_id, hub_files) =
-            fetch_tree(session, rpc, client_id, secret, watch).await?;
+        let (head, hub_id, hub_files) = fetch_tree(session, rpc, client_id, secret, watch).await?;
         let mut manifest = sinkd_core::manifest::load(&manifest_file);
         if reset_base(&settings.state_dir, &key, &watch.path, &hub_id)? {
             manifest = sinkd_core::manifest::Manifest::default();
@@ -738,6 +755,7 @@ async fn push_tree(
             path: watch.path.display().to_string(),
             basis,
             ignore: watch.ignore.clone(),
+            encryption: settings.encryption,
         },
     };
     match rpc_call(session, rpc, &request).await? {
@@ -749,11 +767,13 @@ async fn push_tree(
             delete,
             update_only,
             dir: _,
+            key,
         } => {
             transfer(
                 settings,
                 data_port,
                 token,
+                key,
                 watch,
                 client_sends,
                 delete,
@@ -826,11 +846,7 @@ fn case_shadow(path: &str, side: &std::collections::BTreeMap<String, FileMeta>) 
     side.keys().any(|other| other.to_lowercase() == fold)
 }
 
-fn apply_before_pull(
-    root: &Path,
-    aside: &Path,
-    plan: &[(String, Decision)],
-) -> Result<(), String> {
+fn apply_before_pull(root: &Path, aside: &Path, plan: &[(String, Decision)]) -> Result<(), String> {
     for (path, decision) in plan {
         match decision {
             Decision::TakeLocal | Decision::Conflict { keep_local: true } => {
@@ -845,11 +861,7 @@ fn apply_before_pull(
     Ok(())
 }
 
-fn apply_after_pull(
-    root: &Path,
-    aside: &Path,
-    plan: &[(String, Decision)],
-) -> Result<(), String> {
+fn apply_after_pull(root: &Path, aside: &Path, plan: &[(String, Decision)]) -> Result<(), String> {
     for (path, decision) in plan {
         if matches!(decision, Decision::Conflict { keep_local: true })
             && !same_bytes(&root.join(path), &aside.join(path))
@@ -887,9 +899,10 @@ fn drop_same_conflict(root: &Path, rel: &str) {
 }
 
 fn latest_conflict(root: &Path, rel: &str) -> Option<PathBuf> {
-    let anchor = root
-        .file_name()
-        .map_or_else(|| "anchor".into(), |name| name.to_string_lossy().into_owned());
+    let anchor = root.file_name().map_or_else(
+        || "anchor".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let parent = Path::new(rel).parent().unwrap_or(Path::new(""));
     let dir = expand("~/sinkd/_conflicts_").join(anchor).join(parent);
     let prefix = Path::new(rel)
@@ -962,9 +975,10 @@ fn save_conflict(root: &Path, rel: &str) -> Result<(), String> {
     if !src.is_file() {
         return Ok(());
     }
-    let anchor = root
-        .file_name()
-        .map_or_else(|| "anchor".into(), |name| name.to_string_lossy().into_owned());
+    let anchor = root.file_name().map_or_else(
+        || "anchor".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let dest_root = expand("~/sinkd/_conflicts_").join(anchor);
     let name = Path::new(rel)
         .file_name()
@@ -1052,6 +1066,7 @@ async fn pull(
             delete,
             update_only,
             ignore: watch.ignore.clone(),
+            encryption: settings.encryption,
         },
     };
     match rpc_call(session, rpc, &request).await? {
@@ -1063,11 +1078,13 @@ async fn pull(
             delete,
             update_only,
             dir: _,
+            key,
         } => {
             transfer(
                 settings,
                 data_port,
                 token,
+                key,
                 watch,
                 client_sends,
                 delete,
@@ -1090,6 +1107,7 @@ async fn transfer(
     settings: &ClientSettings,
     data_port: u16,
     token: [u8; 16],
+    key: Option<[u8; 16]>,
     watch: &Watch,
     client_sends: bool,
     delete: bool,
@@ -1120,7 +1138,7 @@ async fn transfer(
         } else {
             Side::Receive
         };
-        sync_socket(
+        sync_socket_keyed(
             &sock,
             side,
             &dir,
@@ -1130,6 +1148,9 @@ async fn transfer(
             },
             rules,
             Some(progress),
+            None,
+            key,
+            false,
         )
         .map(|_| ())
     })
