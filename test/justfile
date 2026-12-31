@@ -1,5 +1,9 @@
 host := `rustc --print host-tuple`
 
+_:
+    @just --list
+
+# workspace tests (excludes sinkd-ui)
 bins TARGET=host:
     cargo test --manifest-path {{source_directory()}}/../Cargo.toml --workspace --exclude sinkd-ui --target {{TARGET}}
 

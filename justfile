@@ -1,5 +1,5 @@
 mod pkg
-mod tests './test'
+mod test
 
 host := `rustc --print host-tuple`
 
@@ -19,16 +19,9 @@ build TARGET=host:
 build-ui TARGET=host:
     cargo build --workspace --release --locked --target {{TARGET}} -p sinkd-ui
 
-# workspace tests (excludes sinkd-ui)
-test TARGET=host:
-    just tests bins {{TARGET}}
-
-test-ui TARGET=host:
-    just tests ui {{TARGET}}
-
-# Alpine compose suite (see test/justfile)
-scenario *cases:
-    just tests docker {{cases}}
+# # Alpine compose suite (see test/justfile)
+# scenario *cases:
+#     just tests docker {{cases}}
 
 clean:
     cargo clean --workspace
