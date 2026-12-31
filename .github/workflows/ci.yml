@@ -69,7 +69,7 @@ jobs:
       - name: Setup Environment (tools)
         run: bash docker/get_tools.sh
       - name: Docker suite
-        run: just scenario docker
+        run: just test scenario
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
