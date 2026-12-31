@@ -43,8 +43,11 @@ jobs:
       - name: clippy (lint)
         run: just lint "$(uname -m)-unknown-linux-musl"
 
-      - name: Test
-        run: just test "$(uname -m)-unknown-linux-musl"
+      - name: Test bins
+        run: just test bins "$(uname -m)-unknown-linux-musl"
+
+      - name: Test ui
+        run: just test ui "$(uname -m)-unknown-linux-musl"
 
       - name: Build ${{ matrix.package_type }} package
         run: just pkg build ${{ matrix.package_type }}
