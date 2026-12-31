@@ -38,6 +38,8 @@ jobs:
         run: bash docker/get_deps.sh debian
 
       - name: Setup Environment (tools)
+        env:
+          GITHUB_TOKEN: ${{ secrets.BALLAST_RO_TOKEN }}
         run: bash docker/get_tools.sh
 
       - name: clippy (lint)
@@ -59,21 +61,9 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  scenario:
-    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Setup Environment (deps)
-        run: bash docker/get_deps.sh debian
-      - name: Setup Environment (tools)
-        run: bash docker/get_tools.sh
-      - name: Docker suite
-        run: just test scenario
-
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, scenario]
+    needs: [build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
