@@ -1,27 +1,28 @@
-FROM rust:1.101-bookworm AS build
-ARG REFLECT_VERSION=0.4.0
-RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        musl-tools clang libclang-dev pkg-config \
-    && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://reflect.ballast.dev/install.sh | sh
-RUN --mount=type=bind,source=.,target=/src \
-    triple="$(uname -m)-unknown-linux-musl" \
-    && cargo build -p sinkd -p sinkd-srv --release --locked --target "$triple"
+ARG BASE=rust:1.101-slim-bookworm
+FROM ${BASE} AS build
+ARG KIND=arch
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin
+
+COPY --chmod=755 get_deps.sh /usr/local/bin/get_deps.sh
+RUN bash /usr/local/bin/get_deps.sh ${KIND}
+COPY --chmod=755 get_tools.sh /usr/local/bin/get_tools.sh
+RUN bash /usr/local/bin/get_tools.sh
+
+RUN --mount=type=bind,from=src,target=/src,rw <<BUILD_SINKD
+TRIPLE=$(uname -m)-unknown-linux-musl
+rustup target add $TRIPLE
+cd /src
+cargo build --workspace --release --locked --target $TRIPLE -p sinkd -p sinkd-srv
+BUILD_SINKD
 
 FROM alpine:3
 RUN apk add --no-cache openssh tcpdump
-COPY --from=build /src/target/$(uname -m)-unknown-linux-musl/release/sinkd /usr/local/bin/sinkd
-COPY --from=build /src/target/$(uname -m)-unknown-linux-musl/release/sinkd-srv /usr/local/bin/sinkd-srv
-COPY --from=build /usr/local/bin/reflect /usr/local/bin/reflect
-COPY entrypoint.sh /usr/local/bin/sinkd-client-entry
-RUN chmod +x /usr/local/bin/* \
-    && ssh-keygen -A \
-    && adduser -D someone \
-    && sed -i 's/^someone:!/someone:*/' /etc/shadow \
-    && mkdir -p /Users \
-    && adduser -D -h /Users/someone someone-laptop \
-ENTRYPOINT ["sinkd-client-entry"]
+COPY --from=build /src/target/*/release/sinkd /usr/local/bin/sinkd
+COPY --from=build /src/target/*/release/sinkd-srv /usr/local/bin/sinkd-srv
+
+WORKDIR /src
+
 
 
 ## To keep host machine user permissions

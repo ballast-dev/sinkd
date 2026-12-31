@@ -1,0 +1,23 @@
+#!/usr/bin/env just --file
+
+_:
+    @just --list
+
+# Musl bins from Docker, then the Alpine scenario image.
+[arg('KIND', pattern='debian|arch')]
+build KIND='debian':
+    #!/bin/bash
+    set -euo pipefail
+    if [[ "{{KIND}}" == "debian" ]]; then
+        BASE=rust:1.101-slim-bookworm
+    elif [[ "{{KIND}}" == "arch" ]]; then
+        BASE=archlinux:base-devel
+    fi
+
+    docker build -t sinkd-pkg-{{KIND}} \
+        --build-arg BASE=${BASE} \
+        --build-arg KIND=${KIND} \
+        .
+
+
+    # docker build -t sinkd-scenario {{source_directory()}}
