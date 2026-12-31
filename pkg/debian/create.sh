@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a .deb into pkg/artifacts/.
+# Build a .deb into dist/.
 # The binary is a static musl build with libreflect.a linked in. No runtime library deps.
 # Set SINKD_BIN / SINKD_SRV_BIN to override.
 # Version is `bump print` from https://github.com/krakjn/bump (bump.toml).
@@ -30,7 +30,7 @@ case "${DEB_ARCH}" in
   *) echo "unsupported architecture ${DEB_ARCH}" >&2; exit 1 ;;
 esac
 
-OUT="${ROOT}/pkg/artifacts"
+OUT="${ROOT}/dist"
 mkdir -p "${OUT}"
 
 STAGE=$(mktemp -d)
@@ -63,10 +63,10 @@ install -m 644 LICENSE "${STAGE}/usr/share/doc/sinkd/copyright"
 install -d "${STAGE}/etc/sinkd" "${STAGE}/usr/lib/systemd/system" \
   "${STAGE}/usr/lib/systemd/user" \
   "${STAGE}/usr/lib/sysusers.d" "${STAGE}/usr/lib/tmpfiles.d"
-install -m 644 "${ROOT}/sinkd-cfg/server.toml" "${STAGE}/etc/sinkd/server.toml"
-install -m 644 "${ROOT}/sinkd-cfg/client.toml" "${STAGE}/usr/share/sinkd/client.toml"
+install -m 644 "${ROOT}/src/config/server.toml" "${STAGE}/etc/sinkd/server.toml"
+install -m 644 "${ROOT}/src/config/client.toml" "${STAGE}/usr/share/sinkd/client.toml"
 install -m 755 "${ROOT}/pkg/install-client-config" "${STAGE}/usr/share/sinkd/install-client-config"
-install -m 644 "${ROOT}/sinkd-cfg/client.toml" "${STAGE}/etc/skel/.config/sinkd/client.toml"
+install -m 644 "${ROOT}/src/config/client.toml" "${STAGE}/etc/skel/.config/sinkd/client.toml"
 install -m 644 "${ROOT}/pkg/systemd/sinkd-srv.service" "${STAGE}/usr/lib/systemd/system/sinkd-srv.service"
 install -m 644 "${ROOT}/pkg/systemd/sinkd@.service" "${STAGE}/usr/lib/systemd/system/sinkd@.service"
 install -m 644 "${ROOT}/pkg/systemd/user/sinkd.service" "${STAGE}/usr/lib/systemd/user/sinkd.service"

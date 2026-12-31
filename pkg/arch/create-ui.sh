@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build an Arch package (sinkd-ui-*.pkg.tar.zst) into pkg/artifacts/.
+# Build an Arch package (sinkd-ui-*.pkg.tar.zst) into dist/.
 # The binary is a normal release build. The window system and Vulkan stay dynamic.
 set -euo pipefail
 
@@ -24,7 +24,7 @@ case "$(uname -m)" in
   *) echo "unsupported machine $(uname -m)" >&2; exit 1 ;;
 esac
 
-OUT="${ROOT}/pkg/artifacts"
+OUT="${ROOT}/dist"
 mkdir -p "${OUT}"
 # makepkg otherwise leaves the archive in its temp dir, which is not the mount.
 export PKGDEST="${OUT}"
@@ -124,9 +124,9 @@ package() {
   install -Dm755 "\${_bin}" "\${pkgdir}/usr/bin/sinkd-ui"
   install -Dm644 "$ROOT/pkg/desktop/sinkd-ui.desktop" "\${pkgdir}/usr/share/applications/sinkd-ui.desktop"
   install -Dm644 "$ROOT/pkg/desktop/sinkd-ui-autostart.desktop" "\${pkgdir}/etc/xdg/autostart/sinkd-ui.desktop"
-  install -Dm644 "$ROOT/sinkd-ui/assets/brand/mark.svg" "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
+  install -Dm644 "$ROOT/src/ui/assets/brand/mark.svg" "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
   for size in 22 32 48 64 128 256 512; do
-    install -Dm644 "$ROOT/sinkd-ui/assets/brand/\${size}.png" \\
+    install -Dm644 "$ROOT/src/ui/assets/brand/\${size}.png" \\
       "\${pkgdir}/usr/share/icons/hicolor/\${size}x\${size}/apps/sinkd-ui.png"
   done
   install -Dm644 "$ROOT/LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"

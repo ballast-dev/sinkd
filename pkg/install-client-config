@@ -1,5 +1,6 @@
 #!/bin/sh
 # Copy the commented client template into each home that does not have one.
+# IS THIS NEEDED? this should be removed
 set -eu
 src=/usr/share/sinkd/client.toml
 [ -f "$src" ] || exit 0

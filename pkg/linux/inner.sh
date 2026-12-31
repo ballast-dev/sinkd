@@ -11,8 +11,8 @@ fi
 
 # makepkg refuses to run as root.
 pack_arch() {
-  mkdir -p "${ROOT}/pkg/artifacts" "${CARGO_TARGET_DIR}"
-  chown -R build:build "${ROOT}/pkg/artifacts" "${CARGO_TARGET_DIR}"
+  mkdir -p "${ROOT}/dist" "${CARGO_TARGET_DIR}"
+  chown -R build:build "${ROOT}/dist" "${CARGO_TARGET_DIR}"
   runuser -u build -- env PATH="/usr/local/cargo/bin:/usr/local/bin:/usr/bin" \
     RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}" \
     CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}" \
@@ -42,11 +42,11 @@ case "${kind}" in
       stage=$(mktemp -d)
       bin="${CARGO_TARGET_DIR}/${musl}/release"
       cp "${bin}/sinkd" "${bin}/sinkd-srv" "${ROOT}/pkg/man/sinkd.1" "${ROOT}/pkg/man/sinkd-srv.1" "${stage}/"
-      mkdir -p "${ROOT}/pkg/artifacts"
-      tar -C "${stage}" -czf "${ROOT}/pkg/artifacts/sinkd-${ver}-linux-${tararch}.tar.gz" \
+      mkdir -p "${ROOT}/dist"
+      tar -C "${stage}" -czf "${ROOT}/dist/sinkd-${ver}-linux-${tararch}.tar.gz" \
         sinkd sinkd-srv sinkd.1 sinkd-srv.1
       rm -rf "${stage}"
-      echo "Wrote ${ROOT}/pkg/artifacts/sinkd-${ver}-linux-${tararch}.tar.gz"
+      echo "Wrote ${ROOT}/dist/sinkd-${ver}-linux-${tararch}.tar.gz"
     fi
     ;;
   debian-ui | arch-ui)

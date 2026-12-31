@@ -14,8 +14,8 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-sinkd-core = { path = "../sinkd-core" }
-sinkd-reflect-sys = { path = "../sinkd-reflect-sys" }
+sinkd-core = { path = "../core" }
+sinkd-reflect-sys = { path = "../reflect-bind" }
 
 [dev-dependencies]
 tempfile = "3"

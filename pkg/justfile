@@ -12,7 +12,7 @@ bins:
 ui-bins:
     cargo build --manifest-path ../Cargo.toml -p sinkd-ui --release --locked --target {{host}}
 
-# Arch package (.pkg.tar.zst) into pkg/artifacts/. Both Linux arches.
+# Arch package (.pkg.tar.zst) into dist/. Both Linux arches.
 arch UI='false':
     #!/bin/bash
     if [[ "{{UI}}" != 'false' ]]; then
@@ -21,7 +21,7 @@ arch UI='false':
         bash linux/build.sh arch
     fi
 
-# Debian package (.deb) into pkg/artifacts/. Both Linux arches. Also writes CLI tarballs.
+# Debian package (.deb) into dist/. Both Linux arches. Also writes CLI tarballs.
 debian UI='false':
     #!/bin/bash
     if [[ "{{UI}}" == true ]]; then
@@ -41,7 +41,7 @@ build KIND='debian':
 
 # Mac bundle icon (sinkd.icns + mac-256.png) from decent-gray-bg.png.
 macos-icon:
-    python3 ../sinkd-ui/assets/brand/build-macos-icon.py
+    python3 ../src/ui/assets/brand/build-macos-icon.py
 
 # Ad-hoc signed Mac installer with sinkd.app and the CLIs.
 macos:
@@ -63,7 +63,7 @@ upload-macos:
     command -v gh >/dev/null 2>&1 || { echo "gh not found." >&2; exit 1; }
     version=$(bump print ../bump.toml)
     version=${version#v}
-    pkg="artifacts/sinkd-${version}-macos-arm64.pkg"
+    pkg="../dist/sinkd-${version}-macos-arm64.pkg"
     [[ -f "${pkg}" ]] || { echo "missing ${pkg}; run: just pkg macos" >&2; exit 1; }
     tag=$(gh release view --json tagName --jq .tagName)
     if [[ "${tag#v}" != "${version}" ]]; then

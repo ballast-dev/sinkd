@@ -1,17 +1,17 @@
 target/
 **/*.rs.bk
 **/*.DS_Store
+.impeccable/
 
 # python virtual environments
 .venv/
 **/__pycache__/
 
-# packaging artifacts
-pkg/artifacts/
-pkg/**/__gen/
+# packaging build output
 dist/
-
-scenario/docker/bin/
+pkg/**/__gen/
+pkg/srv-image/out/
+test/docker/bin/
 pkg/docker/out/
 
 # local libreflect release tarballs for the musl Docker build (temporary)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a .deb into pkg/artifacts/.
+# Build a .deb into dist/.
 # The binary is a normal release build. The window system and Vulkan stay dynamic.
 # Version is `bump print` from https://github.com/krakjn/bump (bump.toml).
 set -euo pipefail
@@ -25,7 +25,7 @@ case "${DEB_ARCH}" in
   *) echo "unsupported architecture ${DEB_ARCH}" >&2; exit 1 ;;
 esac
 
-OUT="${ROOT}/pkg/artifacts"
+OUT="${ROOT}/dist"
 mkdir -p "${OUT}"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
@@ -106,10 +106,10 @@ install -d \
 install "${BIN}" "${STAGE}/usr/bin/sinkd-ui"
 install -m 644 "${ROOT}/pkg/desktop/sinkd-ui.desktop" "${STAGE}/usr/share/applications/sinkd-ui.desktop"
 install -m 644 "${ROOT}/pkg/desktop/sinkd-ui-autostart.desktop" "${STAGE}/etc/xdg/autostart/sinkd-ui.desktop"
-install -m 644 "${ROOT}/sinkd-ui/assets/brand/mark.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
+install -m 644 "${ROOT}/src/ui/assets/brand/mark.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/sinkd-ui.svg"
 for size in 22 32 48 64 128 256 512; do
   install -d "${STAGE}/usr/share/icons/hicolor/${size}x${size}/apps"
-  install -m 644 "${ROOT}/sinkd-ui/assets/brand/${size}.png" \
+  install -m 644 "${ROOT}/src/ui/assets/brand/${size}.png" \
     "${STAGE}/usr/share/icons/hicolor/${size}x${size}/apps/sinkd-ui.png"
 done
 install -m 644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/sinkd-ui/copyright"

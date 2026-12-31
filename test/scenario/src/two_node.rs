@@ -48,6 +48,7 @@ fn bin(name: &str) -> PathBuf {
     let mut path = PathBuf::from(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
         let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         root.pop();
+        root.pop();
         root.join("target").to_string_lossy().into_owned()
     }));
     path.extend([triple, "debug", name]);

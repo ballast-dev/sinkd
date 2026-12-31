@@ -1,4 +1,0 @@
-target/
-scenario/output/
-.git/
-**/*.rs.bk
