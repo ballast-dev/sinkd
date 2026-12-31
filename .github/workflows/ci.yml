@@ -35,10 +35,10 @@ jobs:
 
       # Host is Ubuntu on every matrix job. Arch package deps live in the container.
       - name: Setup Environment (deps)
-        run: ./pkg/linux/get_deps_debian.sh
+        run: bash docker/get_deps.sh debian
 
       - name: Setup Environment (tools)
-        run: ./pkg/linux/get_tools.sh
+        run: bash docker/get_tools.sh
 
       - name: clippy (lint)
         run: just lint "$(uname -m)-unknown-linux-musl"
@@ -62,9 +62,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Setup Environment (deps)
-        run: ./pkg/linux/get_deps_debian.sh
+        run: bash docker/get_deps.sh debian
       - name: Setup Environment (tools)
-        run: ./pkg/linux/get_tools.sh
+        run: bash docker/get_tools.sh
       - name: Docker suite
         run: just scenario docker
 

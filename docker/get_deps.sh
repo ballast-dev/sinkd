@@ -2,28 +2,17 @@
 set -euo pipefail
 
 toolchain() {
-    rustup default 1.100.1 
+    rustup default 1.100.1
     rustup target add "$(uname -m)-unknown-linux-musl"
     rustup component add clippy --toolchain 1.100.1
 }
 
+# makepkg refuses to run as root; inner.sh packs Arch as `build`.
 perms() {
-    # needed?
     useradd -m build
     echo 'build ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/build
     mkdir -p /usr/local/cargo
     chmod -R a+rX /usr/local/rustup /usr/local/cargo
-}
-
-alpine() {
-    apk add --no-cache \
-        ca-certificates \
-        curl \
-        libdbus-1-dev \
-        musl-dev \
-        musl-tools \
-        openssh \
-        tcpdump
 }
 
 archlinux() {
@@ -49,11 +38,13 @@ archlinux() {
 
 debian() {
     # Docker runs this as root. GitHub-hosted runners are the unprivileged runner user.
-    if [[ $(id -u) -eq 0 ]]; then
-        DEBIAN_FRONTEND=noninteractive apt-get "$@"
-    else
-        sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"
-    fi
+    apt() {
+        if [[ $(id -u) -eq 0 ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get "$@"
+        else
+            sudo DEBIAN_FRONTEND=noninteractive apt-get "$@"
+        fi
+    }
 
     apt update -qq
     apt install -y --no-install-recommends \
@@ -82,13 +73,14 @@ debian() {
 
 main() {
     case "$1" in
-        alpine) alpine ;;
         arch) archlinux ;;
         debian) debian ;;
         *) echo "unknown kind $1" >&2; exit 1 ;;
     esac
     toolchain
-    perms
+    if [[ "$1" == arch ]]; then
+        perms
+    fi
 }
 
 main "$@"

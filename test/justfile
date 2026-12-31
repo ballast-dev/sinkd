@@ -13,8 +13,3 @@ ui TARGET=host:
 # Alpine containers. Pass case names to run a subset: just scenario docker sync cli
 scenario *cases:
     @echo "scenario {{cases}}"
-
-# docker *cases:
-#     docker build -t sinkd-test --build-context src=$(pwd)/.. docker/
-#     bash docker/run.sh {{cases}}
-
