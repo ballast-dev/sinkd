@@ -6,7 +6,7 @@ kind="${1:?kind}"
 if [[ -f /src/Cargo.toml ]]; then
   ROOT=/src
 else
-  ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+  ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 fi
 
 # makepkg refuses to run as root.
@@ -52,6 +52,7 @@ case "${kind}" in
   debian-ui | arch-ui)
     export CARGO_TARGET_DIR="${ROOT}/target/pkg-${tararch}-gnu"
     cargo build --manifest-path "${ROOT}/Cargo.toml" -p sinkd-ui --release --locked --target "${gnu}"
+    export SINKD_UI_BIN="${CARGO_TARGET_DIR}/${gnu}/release/sinkd-ui"
     if [[ "${kind}" == debian-ui ]]; then
       bash "${ROOT}/pkg/debian/create-ui.sh"
     else

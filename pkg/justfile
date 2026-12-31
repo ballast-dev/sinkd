@@ -4,48 +4,10 @@ _:
 host := `rustc --print host-tuple`
 target_dir := env_var_or_default("CARGO_TARGET_DIR", source_directory() / "../target")
 
-all:
-    bins ui-bin arch debian
-
-build *args:
-    #!/bin/bash
-    set -euo pipefail
-    echo "{{args}}"
-
-# # Release binaries the Linux packages wrap. .cargo/config.toml selects musl.
-# bins:
-#     cargo build --manifest-path ../Cargo.toml -p sinkd -p sinkd-srv --release --locked
-
-# # Host sinkd-ui for the desktop packages.
-# ui-bin:
-#     cargo build --manifest-path ../Cargo.toml -p sinkd-ui --release --locked --target {{host}}
-
-# Arch package (.pkg.tar.zst) into dist/. Both Linux arches.
-arch UI='false':
-    #!/bin/bash
-    if [[ "{{UI}}" != 'false' ]]; then
-        bash linux/build.sh arch-ui
-    else
-        bash linux/build.sh arch
-    fi
-
-# Debian package (.deb) into dist/. Both Linux arches. Also writes CLI tarballs.
-debian UI='false':
-    #!/bin/bash
-    if [[ "{{UI}}" == true ]]; then
-        bash linux/build.sh debian-ui
-    else
-        bash linux/build.sh debian
-    fi
-
-# # Linux CLI tarballs. debian already writes them.
-# tar:
-#     bash linux/build.sh tar
-
-# # build [debian|arch|debian-ui|arch-ui|tar]
-# [arg('KIND', pattern='debian|arch|debian-ui|arch-ui|tar')]
-# build KIND='debian':
-#     bash linux/build.sh {{KIND}}
+# build [debian|arch|debian-ui|arch-ui|tar]
+[arg('KIND', pattern='debian|arch|debian-ui|arch-ui|tar')]
+build KIND='debian':
+    bash {{source_directory()}}/../docker/build.sh {{KIND}}
 
 # Mac bundle icon (sinkd.icns + mac-256.png) from decent-gray-bg.png.
 macos-icon:

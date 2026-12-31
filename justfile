@@ -1,5 +1,6 @@
 mod pkg
 mod test
+mod docker
 
 host := `rustc --print host-tuple`
 
