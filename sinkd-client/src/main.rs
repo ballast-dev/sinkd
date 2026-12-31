@@ -124,6 +124,7 @@ fn main() -> ExitCode {
                             reserved: None,
                         },
                     ))
+                    .map(|_| ())
                     .map_err(|error| {
                         if error == "name is taken" {
                             format!(

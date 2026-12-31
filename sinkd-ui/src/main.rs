@@ -426,11 +426,6 @@ impl App {
                 if stale {
                     self.notice = None;
                 }
-                if self.page == Page::Setup && self.setup_hub == Some(true) {
-                    if let Some(code) = daemon::hub_code() {
-                        self.hub_code = code;
-                    }
-                }
                 Task::none()
             }
             Message::Nop => Task::none(),
@@ -620,16 +615,20 @@ impl App {
                 Task::none()
             }
             Message::OpenHub => open_hub(),
-            Message::SetupFolder => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Folder to keep in step")
-                        .pick_folder()
-                        .await
-                        .map(|handle| handle.path().to_path_buf())
-                },
-                Message::SetupFolderChosen,
-            ),
+            Message::SetupFolder => {
+                let start = sinkd_core::expand("~/sinkd");
+                Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Folder to keep in step")
+                            .set_directory(&start)
+                            .pick_folder()
+                            .await
+                            .map(|handle| handle.path().to_path_buf())
+                    },
+                    Message::SetupFolderChosen,
+                )
+            }
             Message::SetupFolderChosen(path) => {
                 if let Some(path) = path {
                     let path = path.to_string_lossy().into_owned();
@@ -881,6 +880,18 @@ impl App {
                 let ok = result.is_ok();
                 match result {
                     Ok(note) if note.is_empty() => {}
+                    Ok(note)
+                        if self.page == Page::Setup
+                            && self.setup_hub == Some(true)
+                            && note.len() == 6
+                            && note.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        self.hub_code = note;
+                        self.note(
+                            "Hub is running. Create the administrator account on the hub page.",
+                            false,
+                        );
+                    }
                     Ok(note) => self.note(note, false),
                     Err(error) if error == "name is taken" => {
                         self.pair_ask = Some(
@@ -899,11 +910,6 @@ impl App {
                 }
                 if self.page == Page::Setup && self.setup_hub == Some(false) && self.running {
                     self.page = Page::Browse;
-                }
-                if self.page == Page::Setup && self.setup_hub == Some(true) {
-                    if let Some(code) = daemon::hub_code() {
-                        self.hub_code = code;
-                    }
                 }
                 if ok && self.after_save {
                     self.after_save = false;
@@ -1921,19 +1927,20 @@ impl App {
                         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
                         .join("sinkd-data");
                     daemon::start_hub(&root.to_string_lossy())?;
-                    daemon::pair_local(user, password)?;
-                } else if let Some(link) = link {
-                    daemon::pair_host(&link, None, None, user, password, None)?;
+                    let pair_code = daemon::pair_local(user, password)?;
+                    config::save(&config::path(), &draft_after)?;
+                    service::set(manager, true)?;
+                    Ok(pair_code)
                 } else {
-                    daemon::pair_host("127.0.0.1", Some(code), None, user, password, None)?;
+                    if let Some(link) = link {
+                        daemon::pair_host(&link, None, None, user, password, None)?;
+                    } else {
+                        daemon::pair_host("127.0.0.1", Some(code), None, user, password, None)?;
+                    }
+                    config::save(&config::path(), &draft_after)?;
+                    service::set(manager, true)?;
+                    Ok("Paired with the hub".into())
                 }
-                config::save(&config::path(), &draft_after)?;
-                service::set(manager, true)?;
-                Ok(if hub {
-                    "Hub is running. Create the administrator account on the hub page.".into()
-                } else {
-                    "Paired with the hub".into()
-                })
             },
             Message::Done,
         )
@@ -2171,6 +2178,7 @@ impl App {
                         }
                         Page::Settings => "Ctrl+S saves  ·  Esc goes back",
                         Page::Preview => "Esc goes back",
+                        Page::Setup if self.setup_hub.is_none() => "Choose hub or client",
                         Page::Setup => "Choose a folder, then continue",
                     };
                     if self.page == Page::Browse && !self.marks.is_empty() {

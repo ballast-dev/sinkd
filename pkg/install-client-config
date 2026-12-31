@@ -7,6 +7,8 @@ for home in /home/*; do
   [ -d "$home" ] || continue
   dest="$home/.config/sinkd/client.toml"
   [ -e "$dest" ] && continue
+  uid=$(stat -c %u "$home")
+  [ "$uid" -ge 1000 ] || continue
   owner=$(stat -c %U "$home")
   group=$(stat -c %G "$home")
   install -d -o "$owner" -g "$group" -m 0755 "$home/.config/sinkd"

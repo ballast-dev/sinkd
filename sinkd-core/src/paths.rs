@@ -178,4 +178,11 @@ mod tests {
         let text = hex_encode(&bytes);
         assert_eq!(hex_decode(&text).expect("decode"), bytes);
     }
+
+    #[test]
+    fn default_anchor_expands_under_the_login_home() {
+        let expanded = expand("~/sinkd");
+        assert_eq!(expanded, home().join("sinkd"));
+        assert_ne!(expanded, PathBuf::from("/home/sinkd"));
+    }
 }

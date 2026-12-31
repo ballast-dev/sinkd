@@ -50,7 +50,12 @@ pub fn page(app: &App) -> Element<'_, Message> {
                     .size(13)
                     .color(style::MUTED),
                 row![
-                    text(if folder.is_empty() { "~/sinkd" } else { folder }).size(14),
+                    text(
+                        sinkd_core::expand(if folder.is_empty() { "~/sinkd" } else { folder })
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                    .size(14),
                     button(text("Choose").size(14))
                         .padding([8, 14])
                         .style(style::ghost)

@@ -128,6 +128,7 @@ pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> 
         },
     )
     .await
+    .map(|_| ())
 }
 
 pub async fn pair_with(
@@ -135,7 +136,7 @@ pub async fn pair_with(
     host: &str,
     port: u16,
     req: PairRequest,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let user = req
         .user
         .filter(|name| !name.trim().is_empty())
@@ -212,7 +213,7 @@ pub async fn pair_with(
     save_client_bundle(state, server_id.trim(), host, &ca, &cert, &key, &secret)?;
     ensure_default_anchor(None)?;
     log::info!("paired with {host} ({})", server_id.trim());
-    Ok(())
+    Ok(code)
 }
 
 fn read_code_file(path: &Path) -> Result<String, String> {
