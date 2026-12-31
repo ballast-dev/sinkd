@@ -94,9 +94,128 @@ pub fn device_secret(device: &Device) -> Result<[u8; 32], String> {
         .map_err(|_| "device secret must be 32 bytes".to_string())
 }
 
+pub fn admin_path(state: &Path) -> PathBuf {
+    state.join("admin")
+}
+
+pub fn admin_user_path(state: &Path) -> PathBuf {
+    state.join("admin_user")
+}
+
+/// Administrator username, once one has been chosen.
+#[must_use]
+pub fn admin_user(state: &Path) -> Option<String> {
+    let text = fs::read_to_string(admin_user_path(state)).ok()?;
+    let user = text.trim().to_ascii_lowercase();
+    if user.is_empty() {
+        None
+    } else {
+        Some(user)
+    }
+}
+
+#[must_use]
+pub fn admin_password_set(state: &Path) -> bool {
+    admin_path(state).exists()
+}
+
+/// True when this hub still needs the first-visit administrator form.
+#[must_use]
+pub fn admin_needs_setup(state: &Path) -> bool {
+    !admin_password_set(state)
+}
+
+/// Password is set, but the administrator has not chosen a username yet.
+#[must_use]
+pub fn admin_needs_claim(state: &Path) -> bool {
+    admin_password_set(state) && admin_user(state).is_none()
+}
+
+pub fn admin_matches(state: &Path, password: &str) -> bool {
+    let Ok(stored) = fs::read_to_string(admin_path(state)) else {
+        return false;
+    };
+    verify(stored.trim(), password)
+}
+
+pub fn account_exists(state: &Path, user: &str) -> bool {
+    let Some(user) = normalize_user(user) else {
+        return false;
+    };
+    read_accounts(state)
+        .is_ok_and(|store| store.accounts.iter().any(|account| account.user == user))
+}
+
+/// Check a paired user's password. Does not create an account.
+pub fn user_matches(state: &Path, user: &str, password: &str) -> bool {
+    let Some(user) = normalize_user(user) else {
+        return false;
+    };
+    let Ok(store) = read_accounts(state) else {
+        return false;
+    };
+    store
+        .accounts
+        .iter()
+        .find(|account| account.user == user)
+        .is_some_and(|account| verify(&account.hash, password))
+}
+
+fn reserved_message(user: &str) -> String {
+    format!("{user} is reserved for the hub. Choose another name.")
+}
+
+/// Create the administrator. The name must be free, and no administrator may exist yet.
+pub fn create_admin(state: &Path, user: &str, password: &str) -> Result<String, String> {
+    if !admin_needs_setup(state) {
+        return Err("administrator already set".into());
+    }
+    let user = normalize_user(user).ok_or_else(|| "bad username".to_string())?;
+    if password.len() < 8 {
+        return Err("password must be at least 8 characters".into());
+    }
+    if account_exists(state, &user) {
+        return Err("that name is already used by a paired computer. Choose another name.".into());
+    }
+    store_admin_password(state, password)?;
+    write_admin_user(state, &user)?;
+    Ok(user)
+}
+
+/// Keep the existing administrator password and record the username.
+pub fn claim_admin(state: &Path, password: &str, user: &str) -> Result<String, String> {
+    if !admin_needs_claim(state) {
+        return Err("administrator username already set".into());
+    }
+    if !admin_matches(state, password) {
+        return Err("wrong password".into());
+    }
+    let user = normalize_user(user).ok_or_else(|| "bad username".to_string())?;
+    if account_exists(state, &user) {
+        return Err("that name is already used by a paired computer. Choose another name.".into());
+    }
+    write_admin_user(state, &user)?;
+    Ok(user)
+}
+
+pub fn store_admin_password(state: &Path, password: &str) -> Result<(), String> {
+    if password.len() < 8 {
+        return Err("password must be at least 8 characters".into());
+    }
+    let hash = hash_password(password)?;
+    write_private(&admin_path(state), hash.as_bytes())
+}
+
+fn write_admin_user(state: &Path, user: &str) -> Result<(), String> {
+    write_private(&admin_user_path(state), format!("{user}\n").as_bytes())
+}
+
 /// Create the account when the name is free. An existing name needs the password.
 pub fn admit_user(state: &Path, user: &str, password: &str) -> Result<String, String> {
     let user = normalize_user(user).ok_or_else(|| "bad username".to_string())?;
+    if admin_user(state).as_deref() == Some(user.as_str()) {
+        return Err(reserved_message(&user));
+    }
     if password.len() < 8 {
         return Err("password must be at least 8 characters".into());
     }
@@ -164,6 +283,22 @@ pub fn issue_device(
     );
     write_devices(state, &devices)?;
     Ok((id, secret))
+}
+
+pub fn remember_device_host(state: &Path, id: &str, host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Ok(());
+    }
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut devices = load_devices(state)?;
+    let Some(device) = devices.get_mut(id) else {
+        return Ok(());
+    };
+    if device.host == host {
+        return Ok(());
+    }
+    device.host = host.to_string();
+    write_devices(state, &devices)
 }
 
 pub fn remove_device(state: &Path, id: &str) -> Result<(), String> {
@@ -237,7 +372,10 @@ fn verify(hash: &str, password: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{admit_user, normalize_user};
+    use super::{
+        account_exists, admin_needs_claim, admin_needs_setup, admit_user, claim_admin,
+        create_admin, normalize_user, store_admin_password, user_matches,
+    };
 
     #[test]
     fn names_and_taken_accounts() {
@@ -250,5 +388,41 @@ mod tests {
             admit_user(dir.path(), "tony", "wrong-password").unwrap_err(),
             "name is taken"
         );
+        assert!(user_matches(dir.path(), "tony", "password1"));
+        assert!(!user_matches(dir.path(), "tony", "wrong-password"));
+        assert!(!user_matches(dir.path(), "missing", "password1"));
+        assert!(!account_exists(dir.path(), "missing"));
+    }
+
+    #[test]
+    fn administrator_name_is_reserved_after_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(admin_needs_setup(dir.path()));
+        admit_user(dir.path(), "tony", "password1").unwrap();
+        assert_eq!(
+            create_admin(dir.path(), "Tony", "password1").unwrap_err(),
+            "that name is already used by a paired computer. Choose another name."
+        );
+        assert_eq!(create_admin(dir.path(), "Pat", "password1").unwrap(), "pat");
+        assert!(!admin_needs_setup(dir.path()));
+        assert!(!admin_needs_claim(dir.path()));
+        assert_eq!(
+            admit_user(dir.path(), "PAT", "password1").unwrap_err(),
+            "pat is reserved for the hub. Choose another name."
+        );
+        assert!(admit_user(dir.path(), "tony", "password1").is_ok());
+    }
+
+    #[test]
+    fn password_only_admin_can_claim_a_username() {
+        let dir = tempfile::tempdir().unwrap();
+        store_admin_password(dir.path(), "password1").unwrap();
+        assert!(admin_needs_claim(dir.path()));
+        assert_eq!(
+            claim_admin(dir.path(), "wrong-password", "pat").unwrap_err(),
+            "wrong password"
+        );
+        assert_eq!(claim_admin(dir.path(), "password1", "pat").unwrap(), "pat");
+        assert!(!admin_needs_claim(dir.path()));
     }
 }

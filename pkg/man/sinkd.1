@@ -76,6 +76,9 @@ Folder to watch. Repeat for more than one. Personal tree on the hub, one copy pe
 Pair with the hub at
 .IR host .
 The hub prints a 6-digit code and its fingerprint. Type the code, the account password, and confirm the fingerprint.
+The desktop app asks for a password, a pair code or
+.B sinkd://
+link, and a username that starts as the computer login name.
 .B \-\-user
 defaults to
 .BR $USER .
@@ -83,6 +86,11 @@ defaults to
 skips the fingerprint prompt.
 .B SINKD_PASSWORD
 supplies the password.
+If the name is already on the hub and the password does not match,
+.B sinkd
+says the name is taken and
+.B \-\-user
+chooses another name.
 .I host
 may instead be a
 .B sinkd://

@@ -29,8 +29,8 @@ pub fn page(app: &App) -> Element<'_, Message> {
         pane::note("Loading...")
     } else if app.hub.is_empty() {
         pane::note_action(
-            "No folders yet",
-            "Open settings",
+            "No anchors yet. An anchor is a folder that sinkd keeps the same on your computers.",
+            "Add anchor",
             Message::Show(Page::Settings),
         )
     } else {
@@ -269,7 +269,7 @@ fn anchor_row(
             if std::path::Path::new(&anchor.path).is_dir() {
                 String::new()
             } else {
-                "missing".into()
+                "Not on this computer".into()
             }
         }),
         selected,
@@ -460,28 +460,34 @@ fn toolbar(app: &App) -> Element<'_, Message> {
         tooltip::Position::Bottom,
     );
     let on_settings = app.page == Page::Settings;
-    let right = row![tip(
-        button(icon(
-            Icon::Settings,
-            16.0,
-            if on_settings {
-                style::ACCENT
+    let right = row![
+        button(text("Add anchor").size(13))
+            .padding([6, 10])
+            .style(style::ghost)
+            .on_press(Message::Show(Page::Settings)),
+        tip(
+            button(icon(
+                Icon::Settings,
+                16.0,
+                if on_settings {
+                    style::ACCENT
+                } else {
+                    style::TEXT
+                },
+            ))
+            .width(pane::TOOL)
+            .height(pane::TOOL)
+            .padding(6)
+            .style(style::icon)
+            .on_press(Message::Show(if on_settings {
+                Page::Browse
             } else {
-                style::TEXT
-            },
-        ))
-        .width(pane::TOOL)
-        .height(pane::TOOL)
-        .padding(6)
-        .style(style::icon)
-        .on_press(Message::Show(if on_settings {
-            Page::Browse
-        } else {
-            Page::Settings
-        })),
-        "Settings (Ctrl+,)",
-        tooltip::Position::Bottom,
-    )];
+                Page::Settings
+            })),
+            "Settings (Ctrl+,)",
+            tooltip::Position::Bottom,
+        )
+    ];
     container(
         row![
             brand,
@@ -506,7 +512,7 @@ pub fn settings_bar() -> Element<'static, Message> {
         row![
             brand(18.0),
             pane::simple_crumbs(vec![
-                ("browse".into(), Some(Message::Show(Page::Browse))),
+                ("Anchors".into(), Some(Message::Show(Page::Browse))),
                 ("Settings".into(), None),
             ]),
         ]
@@ -759,10 +765,14 @@ fn confirm_card(app: &App) -> Element<'_, Message> {
 pub fn daemon_control(app: &App) -> Element<'_, Message> {
     let (tone, label, action) = if app.busy {
         (style::WARNING, "Working...", "")
-    } else if app.running {
-        (style::SUCCESS, "Running", "Stop")
-    } else {
+    } else if !app.running {
         (style::FAINT, "Stopped", "Start")
+    } else if app.paused {
+        (style::WARNING, "Paused", "Stop")
+    } else if app.syncing {
+        (style::ACCENT, "Syncing", "Stop")
+    } else {
+        (style::SUCCESS, "Synced", "Stop")
     };
     button(
         row![

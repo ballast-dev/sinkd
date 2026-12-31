@@ -146,4 +146,10 @@ if [[ ${#found[@]} -eq 0 ]]; then
   echo "makepkg wrote no package into ${OUT}" >&2
   exit 1
 fi
+for pkg in "${found[@]}"; do
+  if ! tar -tf "${pkg}" >/dev/null; then
+    echo "package archive is truncated or corrupt: ${pkg}" >&2
+    exit 1
+  fi
+done
 printf 'Wrote %s\n' "${found[@]}"

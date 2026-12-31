@@ -162,7 +162,9 @@ struct App {
     code: String,
     pair_user: String,
     pair_password: String,
-    pair_fingerprint: String,
+    pair_link: String,
+    pair_show: bool,
+    pair_ask: Option<String>,
     notice: Option<Notice>,
     running: bool,
     paused: bool,
@@ -236,9 +238,11 @@ enum Message {
     PickAnchor,
     AnchorChosen(Option<std::path::PathBuf>),
     Code(String),
+    PairLink(String),
     PairUser(String),
     PairPassword(String),
-    PairFingerprint(String),
+    TogglePassword,
+    DismissPairAsk,
     Save,
     KeepHubCopy,
     DeleteHubCopy,
@@ -246,6 +250,8 @@ enum Message {
     Revert,
     Pair,
     SetupRole(bool),
+    SetupBack,
+    OpenHub,
     SetupFolder,
     SetupFolderChosen(Option<std::path::PathBuf>),
     SetupFinish,
@@ -314,9 +320,11 @@ impl App {
             draft,
             new_anchor: String::new(),
             code: String::new(),
-            pair_user: String::new(),
+            pair_user: login_name(),
             pair_password: String::new(),
-            pair_fingerprint: String::new(),
+            pair_link: String::new(),
+            pair_show: false,
+            pair_ask: None,
             notice: None,
             running: false,
             paused: false,
@@ -463,6 +471,9 @@ impl App {
                 Task::none()
             }
             Message::Show(page) => {
+                if page != Page::Settings && page != Page::Setup {
+                    self.pair_show = false;
+                }
                 self.page = page;
                 Task::none()
             }
@@ -554,6 +565,10 @@ impl App {
                 self.code = value;
                 Task::none()
             }
+            Message::PairLink(value) => {
+                self.pair_link = value;
+                Task::none()
+            }
             Message::PairUser(value) => {
                 self.pair_user = value;
                 Task::none()
@@ -562,8 +577,12 @@ impl App {
                 self.pair_password = value;
                 Task::none()
             }
-            Message::PairFingerprint(value) => {
-                self.pair_fingerprint = value;
+            Message::TogglePassword => {
+                self.pair_show = !self.pair_show;
+                Task::none()
+            }
+            Message::DismissPairAsk => {
+                self.pair_ask = None;
                 Task::none()
             }
             Message::Save => self.save(),
@@ -583,8 +602,24 @@ impl App {
                 if hub {
                     self.draft.server = "127.0.0.1".into();
                 }
+                if self.pair_user.trim().is_empty() {
+                    self.pair_user = login_name();
+                }
+                if self.draft.anchors.is_empty() {
+                    self.draft.anchors.push(config::AnchorDraft {
+                        path: "~/sinkd".into(),
+                        ignore: "/_conflicts_/".into(),
+                    });
+                }
                 Task::none()
             }
+            Message::SetupBack => {
+                self.setup_hub = None;
+                self.hub_code.clear();
+                self.pair_show = false;
+                Task::none()
+            }
+            Message::OpenHub => open_hub(),
             Message::SetupFolder => Task::perform(
                 async {
                     rfd::AsyncFileDialog::new()
@@ -847,9 +882,21 @@ impl App {
                 match result {
                     Ok(note) if note.is_empty() => {}
                     Ok(note) => self.note(note, false),
+                    Err(error) if error == "name is taken" => {
+                        self.pair_ask = Some(
+                            "That username is already on the hub. Enter a different username."
+                                .into(),
+                        );
+                    }
                     Err(error) => self.note(error, true),
                 }
                 self.running = service::running(self.manager);
+                if self.page == Page::Setup && ok {
+                    if let Ok(draft) = config::load(&config::path()) {
+                        self.saved = draft.clone();
+                        self.draft = draft;
+                    }
+                }
                 if self.page == Page::Setup && self.setup_hub == Some(false) && self.running {
                     self.page = Page::Browse;
                 }
@@ -1238,6 +1285,18 @@ impl App {
     }
 
     fn ask_delete(&mut self, only: Option<String>) -> Task<Message> {
+        if self.level == BrowseLevel::Hub {
+            let key = only.clone().or_else(|| self.row.clone());
+            if let Some(key) = key {
+                if let Some(anchor) = self.hub.iter().find(|anchor| anchor.key == key) {
+                    let path = anchor.path.clone();
+                    self.draft.anchors.retain(|anchor| anchor.path != path);
+                    self.note(format!("Stop syncing {path}. Save to apply."), false);
+                }
+            }
+            self.menu = None;
+            return Task::none();
+        }
         let marked = only.as_ref().is_some_and(|id| {
             if self.level == BrowseLevel::Hub {
                 self.marked_hub_anchor(id)
@@ -1502,15 +1561,34 @@ impl App {
                 }
                 Task::none()
             }
-            (Key::Named(Named::Escape), Page::Settings | Page::Preview) => {
+            (Key::Named(Named::Tab), Page::Settings | Page::Setup) => {
+                if modifiers.shift() {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                }
+            }
+            (Key::Named(Named::Escape), Page::Settings | Page::Setup | Page::Preview) => {
+                if self.pair_ask.is_some() {
+                    self.pair_ask = None;
+                    return Task::none();
+                }
                 if self.stop_ask.is_some() {
                     self.stop_ask = None;
                     return Task::none();
                 }
+                if self.page == Page::Setup {
+                    return Task::none();
+                }
                 self.page = Page::Browse;
+                self.pair_show = false;
                 Task::none()
             }
             (Key::Named(Named::Delete), Page::Browse) if modifiers.shift() => {
+                self.note(
+                    "Shift+Delete erases the file. It does not go to the trash.",
+                    true,
+                );
                 self.update(Message::Purge)
             }
             (Key::Named(Named::Delete), Page::Browse) => self.ask_delete(None),
@@ -1705,12 +1783,24 @@ impl App {
 
     fn commit_save(&mut self, delete_hub: bool) -> Task<Message> {
         let stopped = self.stop_ask.take().unwrap_or_default();
+        if let Ok(disk) = config::load(&config::path()) {
+            if disk != self.saved {
+                self.draft = config::rebase(&disk, &self.saved, &self.draft);
+                self.saved = disk;
+                self.note(
+                    "The config file changed outside this window. Check the list, then save again.",
+                    true,
+                );
+                return Task::none();
+            }
+        }
         if let Err(error) = config::save(&config::path(), &self.draft) {
             self.note(error, true);
             return Task::none();
         }
         self.saved = self.draft.clone();
-        let running = self.running;
+        let running = service::running(self.manager);
+        self.running = running;
         let manager = self.manager;
         if running {
             self.busy = true;
@@ -1784,34 +1874,43 @@ impl App {
         let Some(hub) = self.setup_hub else {
             return Task::none();
         };
-        if self
-            .draft
-            .anchors
-            .first()
-            .is_none_or(|anchor| anchor.path.trim().is_empty())
-        {
-            self.note("Choose a folder first", true);
+        if self.draft.anchors.is_empty() {
+            self.draft.anchors.push(config::AnchorDraft {
+                path: "~/sinkd".into(),
+                ignore: "/_conflicts_/".into(),
+            });
+        }
+        if self.pair_user.trim().is_empty() {
+            self.pair_ask = Some("Enter a username to pair.".into());
             return Task::none();
         }
-        if !hub && (self.draft.server.trim().is_empty() || self.code.trim().is_empty()) {
-            self.note("Hub address and the 6-digit code are required", true);
-            return Task::none();
-        }
-        if let Err(error) = config::save(&config::path(), &self.draft) {
-            self.note(error, true);
-            return Task::none();
-        }
-        self.saved = self.draft.clone();
-        self.busy = true;
-        let host = self.draft.server.trim().to_string();
+        let link = pair_link(&self.pair_link, &self.code);
         let code = self.code.trim().to_string();
-        let port = self.draft.pair_port.trim().to_string();
-        let user = empty_none(&self.pair_user);
-        let password = empty_none(&self.pair_password);
-        let fingerprint = empty_none(&self.pair_fingerprint);
-        if password.is_none() {
-            self.note("Password is required to pair", true);
+        if !hub && link.is_none() && code.is_empty() {
+            self.note("Paste a server link, or enter the pair code.", true);
             return Task::none();
+        }
+        let user = Some(self.pair_user.trim().to_string());
+        let password = empty_none(&self.pair_password);
+        if password.as_ref().is_none_or(|password| password.len() < 8) {
+            self.note("Password must be at least 8 characters", true);
+            return Task::none();
+        }
+        self.busy = true;
+        let mut draft_after = self.draft.clone();
+        if hub {
+            draft_after.server = "127.0.0.1".into();
+        } else if let Some(link) = &link {
+            match sinkd_client::parse_pair_target(link, 7449, None) {
+                Ok((host, _, _)) => draft_after.server = host,
+                Err(error) => {
+                    self.busy = false;
+                    self.note(error, true);
+                    return Task::none();
+                }
+            }
+        } else {
+            draft_after.server = "127.0.0.1".into();
         }
         let manager = self.manager;
         Task::perform(
@@ -1823,20 +1922,15 @@ impl App {
                         .join("sinkd-data");
                     daemon::start_hub(&root.to_string_lossy())?;
                     daemon::pair_local(user, password)?;
+                } else if let Some(link) = link {
+                    daemon::pair_host(&link, None, None, user, password, None)?;
                 } else {
-                    let pair_port = if port.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            port.parse::<u16>()
-                                .map_err(|_| format!("port {port} is not a number"))?,
-                        )
-                    };
-                    daemon::pair_host(&host, Some(code), pair_port, user, password, fingerprint)?;
+                    daemon::pair_host("127.0.0.1", Some(code), None, user, password, None)?;
                 }
+                config::save(&config::path(), &draft_after)?;
                 service::set(manager, true)?;
                 Ok(if hub {
-                    "Hub is running. Pair the other machine with the code below.".into()
+                    "Hub is running. Create the administrator account on the hub page.".into()
                 } else {
                     "Paired with the hub".into()
                 })
@@ -1849,32 +1943,30 @@ impl App {
         if self.busy {
             return Task::none();
         }
+        if self.pair_user.trim().is_empty() {
+            self.pair_ask = Some("Enter a username to pair.".into());
+            return Task::none();
+        }
         let host = self.draft.server.trim().to_string();
         let code = self.code.trim().to_string();
-        let link = if code.starts_with("sinkd://") {
-            Some(code.clone())
-        } else if host.starts_with("sinkd://") {
-            Some(host.clone())
-        } else {
-            None
-        };
+        let link = pair_link(&self.pair_link, &self.code)
+            .or_else(|| host.starts_with("sinkd://").then(|| host.clone()));
         if link.is_none() && (host.is_empty() || code.is_empty()) {
-            self.note("Server and the hub code are required to pair", true);
+            self.note("A pair code or a server link is required to pair", true);
             return Task::none();
         }
         let port = self.draft.pair_port.trim().to_string();
-        let user = empty_none(&self.pair_user);
+        let user = Some(self.pair_user.trim().to_string());
         let password = empty_none(&self.pair_password);
-        let fingerprint = empty_none(&self.pair_fingerprint);
-        if password.is_none() {
-            self.note("Password is required to pair", true);
+        if password.as_ref().is_none_or(|password| password.len() < 8) {
+            self.note("Password must be at least 8 characters", true);
             return Task::none();
         }
         self.busy = true;
         Task::perform(
             async move {
                 if let Some(link) = link {
-                    daemon::pair_host(&link, None, None, user, password, fingerprint)
+                    daemon::pair_host(&link, None, None, user, password, None)
                 } else {
                     let pair_port = if port.is_empty() {
                         None
@@ -1884,7 +1976,7 @@ impl App {
                                 .map_err(|_| format!("port {port} is not a number"))?,
                         )
                     };
-                    daemon::pair_host(&host, Some(code), pair_port, user, password, fingerprint)
+                    daemon::pair_host(&host, Some(code), pair_port, user, password, None)
                 }
             },
             |result| Message::Done(result.map(|_| "Paired with the hub".into())),
@@ -2017,12 +2109,22 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::main);
-        column![
-            body,
-            rule::horizontal(1).style(style::divider),
-            self.status_bar()
-        ]
-        .into()
+        let mut col = column![body];
+        if matches!(self.page, Page::Browse | Page::Settings)
+            && (self.draft != self.saved || !self.new_anchor.trim().is_empty())
+        {
+            col = col
+                .push(rule::horizontal(1).style(style::divider))
+                .push(settings::save_bar(self));
+        }
+        col = col
+            .push(rule::horizontal(1).style(style::divider))
+            .push(self.status_bar());
+        if self.pair_ask.is_some() {
+            iced::widget::Stack::with_children(vec![col.into(), pair_card(self)]).into()
+        } else {
+            col.into()
+        }
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
@@ -2138,6 +2240,13 @@ fn dot<'a>(tone: iced::Color) -> Element<'a, Message> {
         .into()
 }
 
+fn open_hub() -> Task<Message> {
+    Task::perform(
+        async { daemon::open_hub_page().map(|()| String::new()) },
+        Message::Done,
+    )
+}
+
 fn open(path: String) -> Task<Message> {
     Task::perform(
         async move { daemon::open_path(&path).map(|()| String::new()) },
@@ -2230,6 +2339,48 @@ fn empty_none(text: &str) -> Option<String> {
     } else {
         Some(text.to_string())
     }
+}
+
+fn login_name() -> String {
+    std::env::var("USER")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_default()
+}
+
+fn pair_link(link: &str, code: &str) -> Option<String> {
+    let link = link.trim();
+    if link.starts_with("sinkd://") {
+        return Some(link.to_string());
+    }
+    let code = code.trim();
+    code.starts_with("sinkd://").then(|| code.to_string())
+}
+
+fn pair_card(app: &App) -> Element<'_, Message> {
+    let Some(ask) = &app.pair_ask else {
+        return Space::new().into();
+    };
+    let card = container(
+        column![
+            text(ask).size(15).font(style::BOLD),
+            button(text("OK").size(13))
+                .padding([6, 14])
+                .style(style::primary)
+                .on_press(Message::DismissPairAsk),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .width(420)
+    .style(style::tip);
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
 }
 
 fn same_folder(left: &str, right: &str) -> bool {

@@ -1,24 +1,25 @@
-//! First-run: hub or client, a folder, then the 6-digit pair code.
+//! First-run: hub or client, a folder, then pairing.
 
-use iced::widget::{button, column, container, row, text, text_input};
+use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
+use crate::settings::{pair_account, pair_target};
 use crate::{style, App, Message};
 
 pub fn page(app: &App) -> Element<'_, Message> {
     let mut col = column![
         text("Set up sinkd").size(22).font(style::BOLD),
-        text("This machine can hold the files, or it can follow another machine.")
+        text("This computer can hold the files, or it can follow another computer.")
             .size(14)
             .color(style::MUTED),
     ]
     .spacing(16)
-    .max_width(520);
+    .max_width(640);
 
     if app.setup_hub.is_none() {
         col = col.push(
             row![
-                button(text("This machine is the hub").size(14))
+                button(text("This computer is the hub").size(14))
                     .padding([10, 16])
                     .style(style::primary)
                     .on_press(Message::SetupRole(true)),
@@ -35,17 +36,21 @@ pub fn page(app: &App) -> Element<'_, Message> {
             .anchors
             .first()
             .map(|anchor| anchor.path.as_str())
-            .unwrap_or("");
+            .unwrap_or("~/sinkd");
+        col = col.push(
+            button(text("Back").size(13))
+                .padding([6, 12])
+                .style(style::ghost)
+                .on_press(Message::SetupBack),
+        );
         col = col.push(
             column![
-                text("Folder to keep in step").size(12).color(style::MUTED),
+                text("Anchor").size(12).color(style::MUTED),
+                text("An anchor is a folder that sinkd keeps the same on your computers.")
+                    .size(13)
+                    .color(style::MUTED),
                 row![
-                    text(if folder.is_empty() {
-                        "None chosen"
-                    } else {
-                        folder
-                    })
-                    .size(14),
+                    text(if folder.is_empty() { "~/sinkd" } else { folder }).size(14),
                     button(text("Choose").size(14))
                         .padding([8, 14])
                         .style(style::ghost)
@@ -60,71 +65,57 @@ pub fn page(app: &App) -> Element<'_, Message> {
             col = col
                 .push(
                     column![
-                        text("Hub address").size(12).color(style::MUTED),
-                        text_input("192.168.1.20", &app.draft.server)
-                            .on_input(Message::Server)
-                            .padding([8, 10])
-                            .size(14)
-                            .style(style::input),
+                        text("Pair with the hub").size(12).color(style::MUTED),
+                        text("Paste a sinkd:// link, or type the pair code if the hub is on this computer.")
+                            .size(12)
+                            .color(style::MUTED),
+                        pair_target(app, Message::SetupFinish),
                     ]
                     .spacing(6),
                 )
-                .push(
-                    column![
-                        text("6-digit code from the hub")
-                            .size(12)
-                            .color(style::MUTED),
-                        text_input("123456", &app.code)
-                            .on_input(Message::Code)
-                            .on_submit(Message::SetupFinish)
-                            .padding([8, 10])
-                            .size(14)
-                            .style(style::input),
-                        text_input("Username", &app.pair_user)
-                            .on_input(Message::PairUser)
-                            .padding([8, 10])
-                            .size(14)
-                            .style(style::input),
-                        text_input("Password", &app.pair_password)
-                            .on_input(Message::PairPassword)
-                            .padding([8, 10])
-                            .size(14)
-                            .style(style::input),
-                        text_input("Hub fingerprint", &app.pair_fingerprint)
-                            .on_input(Message::PairFingerprint)
-                            .padding([8, 10])
-                            .size(14)
-                            .style(style::input),
-                    ]
-                    .spacing(6),
-                );
+                .push(pair_account(app, Message::SetupFinish));
         } else if !app.hub_code.is_empty() {
             col = col.push(
                 column![
-                    text("Code for the other machine")
+                    text("Code for the other computer")
                         .size(12)
                         .color(style::MUTED),
                     text(&app.hub_code).size(28).font(style::BOLD),
-                    text("On the other machine, choose Connect to a hub and type this code.")
+                    text("On the other computer, choose Connect to a hub and type this code.")
                         .size(13)
                         .color(style::MUTED),
+                    text("Then open the hub page and create the administrator account. The first person to open that page can do it.")
+                        .size(13)
+                        .color(style::MUTED),
+                    button(text("Set up the administrator account").size(14))
+                        .padding([8, 14])
+                        .style(style::primary)
+                        .on_press(Message::OpenHub),
                 ]
                 .spacing(6),
             );
+        } else {
+            col = col
+                .push(
+                    text("Pick a name other than the administrator name you will use on the hub page.")
+                        .size(12)
+                        .color(style::MUTED),
+                )
+                .push(pair_account(app, Message::SetupFinish));
         }
         let ready = !app.busy
-            && !folder.is_empty()
             && app.pair_password.trim().len() >= 8
             && (app.setup_hub == Some(true) || client_ready(app));
-        col = col.push(
-            button(text(if app.busy { "Working..." } else { "Continue" }).size(14))
-                .padding([10, 18])
-                .style(style::primary)
-                .on_press_maybe(ready.then_some(Message::SetupFinish)),
-        );
-        if app.setup_hub == Some(true) && !app.hub_code.is_empty() {
+        if app.hub_code.is_empty() {
             col = col.push(
-                button(text("Open files").size(14))
+                button(text(if app.busy { "Working..." } else { "Continue" }).size(14))
+                    .padding([10, 18])
+                    .style(style::primary)
+                    .on_press_maybe(ready.then_some(Message::SetupFinish)),
+            );
+        } else {
+            col = col.push(
+                button(text("Open anchors").size(14))
                     .padding([8, 14])
                     .style(style::ghost)
                     .on_press(Message::Show(crate::Page::Browse)),
@@ -141,7 +132,7 @@ pub fn page(app: &App) -> Element<'_, Message> {
 }
 
 fn client_ready(app: &App) -> bool {
-    !app.draft.server.trim().is_empty()
-        && app.code.trim().len() >= 6
-        && app.pair_password.trim().len() >= 8
+    let link =
+        app.pair_link.trim().starts_with("sinkd://") || app.code.trim().starts_with("sinkd://");
+    app.pair_password.trim().len() >= 8 && (link || !app.code.trim().is_empty())
 }

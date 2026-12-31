@@ -4,7 +4,7 @@ mod folders;
 pub mod hub;
 mod status;
 
-pub use folders::{add_folder, ensure_default_anchor, list_folders, remove_folder};
+pub use folders::{add_folder, ensure_default_anchor, list_folders, refuse_overlap, remove_folder};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +104,12 @@ pub struct PairRequest {
     pub user: Option<String>,
     pub password: Option<String>,
     pub fingerprint: Option<String>,
+    /// When this login is already paired as someone else, continue without asking.
+    pub switch_user: bool,
+    /// Read the one-time code from this file instead of the request or the terminal.
+    pub code_file: Option<PathBuf>,
+    /// Administrator name, when the caller already knows it. Checked before connecting.
+    pub reserved: Option<String>,
 }
 
 pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> Result<(), String> {
@@ -116,6 +122,9 @@ pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> 
             user: None,
             password: None,
             fingerprint: None,
+            switch_user: false,
+            code_file: None,
+            reserved: None,
         },
     )
     .await
@@ -131,6 +140,14 @@ pub async fn pair_with(
         .user
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(user_name);
+    if let Some(reserved) = req.reserved.as_deref() {
+        if user.trim().eq_ignore_ascii_case(reserved.trim()) && !reserved.trim().is_empty() {
+            return Err(format!(
+                "{} is reserved for the hub. Choose another name.",
+                reserved.trim().to_ascii_lowercase()
+            ));
+        }
+    }
     let password = match req
         .password
         .or_else(|| std::env::var("SINKD_PASSWORD").ok())
@@ -139,7 +156,7 @@ pub async fn pair_with(
         _ if std::io::IsTerminal::is_terminal(&std::io::stdin()) => read_secret("password: ")?,
         _ => return Err("set SINKD_PASSWORD".into()),
     };
-    confirm_switch(state, &user)?;
+    confirm_switch(state, &user, req.switch_user)?;
     let tcp = TcpStream::connect((host, port))
         .await
         .map_err(|e| format!("pair {host}:{port}: {e}"))?;
@@ -147,9 +164,16 @@ pub async fn pair_with(
     write_frame(&mut sock, user.as_bytes()).await?;
     let ready = read_frame(&mut sock).await?;
     if ready != b"ready" {
-        return Err("server did not accept a pair".into());
+        let message = String::from_utf8_lossy(&ready);
+        return Err(if message.is_empty() || ready == b"no" {
+            "server did not accept a pair".into()
+        } else {
+            message.into_owned()
+        });
     }
-    let code = if let Some(code) = req.code {
+    let code = if let Some(path) = req.code_file.as_deref() {
+        read_code_file(path)?
+    } else if let Some(code) = req.code {
         code
     } else {
         eprint!("code from the server: ");
@@ -191,7 +215,52 @@ pub async fn pair_with(
     Ok(())
 }
 
-fn confirm_switch(state: &Path, user: &str) -> Result<(), String> {
+fn read_code_file(path: &Path) -> Result<String, String> {
+    for _ in 0..40 {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let code: String = text.chars().filter(char::is_ascii_digit).take(6).collect();
+            if code.len() == 6 {
+                return Ok(code);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err("hub did not publish a pair code".into())
+}
+
+/// Read the hub certificate fingerprint. Does not start a pair or use a code.
+pub async fn hub_fingerprint(host: &str, port: u16) -> Result<String, String> {
+    let tcp = TcpStream::connect((host, port))
+        .await
+        .map_err(|e| format!("pair {host}:{port}: {e}"))?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(Pin {
+            seen: std::sync::Arc::clone(&seen),
+        }))
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from("sinkd-server")
+        .map_err(|e| e.to_string())?
+        .to_owned();
+    let _sock = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("pair tls: {e}"))?;
+    let got = seen
+        .lock()
+        .map_err(|_| "fingerprint lock".to_string())?
+        .clone();
+    if got.is_empty() {
+        Err("hub did not send a fingerprint".into())
+    } else {
+        Ok(got)
+    }
+}
+
+fn confirm_switch(state: &Path, user: &str, allowed: bool) -> Result<(), String> {
     let Ok(previous) = std::fs::read_to_string(state.join("user")) else {
         return Ok(());
     };
@@ -199,7 +268,7 @@ fn confirm_switch(state: &Path, user: &str) -> Result<(), String> {
     if previous.is_empty() || previous == user.trim().to_ascii_lowercase() {
         return Ok(());
     }
-    if std::env::var_os("SINKD_PAIR_YES").is_some() {
+    if allowed || std::env::var_os("SINKD_PAIR_YES").is_some() {
         return Ok(());
     }
     eprintln!("this login is paired as {previous}; pairing as {user} will sync its folders to that account");

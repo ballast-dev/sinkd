@@ -328,6 +328,13 @@ async fn handle_pair(
         .await
         .map_err(|e| format!("pair tls: {e}"))?;
     let user = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
+    if let Some(admin) = sinkd_core::admin_user(state) {
+        if user.trim().eq_ignore_ascii_case(&admin) {
+            let message = format!("{admin} is reserved for the hub. Choose another name.");
+            write_frame(&mut sock, message.as_bytes()).await?;
+            return Err(message);
+        }
+    }
     let code = match take_code(fixed, &mut hub.lock().await.pending) {
         Some(code) => code,
         None => format!(
@@ -1082,6 +1089,7 @@ async fn set_watch(
             keys,
         },
     );
+    let _ = sinkd_core::remember_device_host(&locked.state_dir, &request.client_id, host);
     if let Err(message) = save_watches(&locked) {
         return Reply::Failed { message };
     }

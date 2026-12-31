@@ -1,5 +1,19 @@
 const app = document.querySelector("#app");
 
+const state = {
+  session: null,
+  tab: "dashboard",
+  home: null,
+  dash: null,
+  error: "",
+  pair: null,
+  browse: emptyBrowse(),
+};
+
+function emptyBrowse() {
+  return { anchors: [], group: null, key: null, dir: "", row: null, listings: new Map(), error: "" };
+}
+
 async function api(path, options) {
   const res = await fetch(path, {
     credentials: "same-origin",
@@ -11,6 +25,7 @@ async function api(path, options) {
   });
   if (res.status === 401) {
     const session = await fetch("/api/session").then((r) => r.json());
+    state.session = session;
     renderGate(session);
     throw new Error("login");
   }
@@ -38,40 +53,130 @@ function bytes(n) {
   return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+function deviceName(device) {
+  if (device.host) return device.host;
+  return `New device ${String(device.id || "").slice(0, 8)}`;
+}
+
+function when(secs) {
+  if (!secs) return "Not seen yet";
+  return new Date(secs * 1000).toLocaleString();
+}
+
+async function boot() {
+  const session = await fetch("/api/session").then((r) => r.json());
+  state.session = session;
+  if (!session.authed) {
+    renderGate(session);
+    return;
+  }
+  route();
+}
+
+const EYE = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>`;
+const EYE_OFF = `<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>`;
+
+function secretInput(autocomplete, extra) {
+  return `<div class="secret">
+    <input id="password" type="password" autocomplete="${autocomplete}" required${extra || ""}>
+    <button type="button" class="reveal" aria-label="Show password" aria-pressed="false">${EYE}</button>
+  </div>`;
+}
+
+function bindReveal() {
+  app.querySelectorAll(".reveal").forEach((button) => {
+    button.onclick = () => {
+      const input = button.parentElement.querySelector("input");
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      button.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      button.setAttribute("aria-pressed", show ? "true" : "false");
+      button.innerHTML = show ? EYE_OFF : EYE;
+    };
+  });
+}
+
 function renderGate(session) {
-  document.body.classList.remove("browse");
   stopDash();
-  const setup = session.setup;
+  document.body.className = "";
+  if (session.setup) {
+    app.innerHTML = `
+      <section class="gate">
+        <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
+        <h2>Setup Administrator account</h2>
+        <p>Pick a unique username. This name will be reserved. Regular syncing uses the username from your computer, so pick something different.</p>
+        <form id="gate">
+          <label for="user">Username</label>
+          <input id="user" autocomplete="username" required>
+          <label for="password">Password</label>
+          ${secretInput("new-password", ' minlength="8"')}
+          <button class="primary" type="submit">Create account</button>
+          <p id="gate-error" class="error"></p>
+        </form>
+      </section>`;
+    bindReveal();
+    bindGate("/api/setup");
+    return;
+  }
+  if (session.claim) {
+    app.innerHTML = `
+      <section class="gate">
+        <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
+        <h2>Choose an administrator username</h2>
+        <p>This hub already has an administrator password. Enter it, then pick a unique username. This name will be reserved. Regular syncing uses the username from your computer, so pick something different.</p>
+        <form id="gate">
+          <label for="password">Current password</label>
+          ${secretInput("current-password")}
+          <label for="user">Username</label>
+          <input id="user" autocomplete="username" required>
+          <button class="primary" type="submit">Save username</button>
+          <p id="gate-error" class="error"></p>
+        </form>
+      </section>`;
+    bindReveal();
+    bindGate("/api/claim");
+    return;
+  }
   app.innerHTML = `
     <section class="gate">
       <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
-      <p class="muted">${setup ? "Choose an admin password for this hub." : "Sign in to this hub."}</p>
+      <p>Sign in to this hub.</p>
       <form id="gate">
-        <input id="password" type="password" autocomplete="${setup ? "new-password" : "current-password"}" placeholder="Password" required minlength="8">
-        <p><button class="primary" type="submit">${setup ? "Save password" : "Sign in"}</button></p>
+        <label for="user">Username</label>
+        <input id="user" autocomplete="username" required>
+        <label for="password">Password</label>
+        ${secretInput("current-password")}
+        <button class="primary" type="submit">Sign in</button>
         <p id="gate-error" class="error"></p>
       </form>
     </section>`;
+  bindReveal();
+  bindGate("/api/login");
+}
+
+function bindGate(path) {
   app.querySelector("#gate").onsubmit = async (event) => {
     event.preventDefault();
+    const user = app.querySelector("#user").value;
     const password = app.querySelector("#password").value;
     try {
-      await api(setup ? "/api/setup" : "/api/login", {
-        method: "POST",
-        body: JSON.stringify({ password }),
-      });
-      route();
+      await api(path, { method: "POST", body: JSON.stringify({ user, password }) });
+      location.hash = "";
+      await boot();
     } catch (error) {
-      if (error.message !== "login") {
-        app.querySelector("#gate-error").textContent = error.message;
-      }
+      if (error.message !== "login") app.querySelector("#gate-error").textContent = error.message;
     }
   };
 }
 
 function route() {
-  if (location.hash === "#browse") renderBrowse();
-  else renderApp();
+  const hash = location.hash.replace(/^#/, "");
+  if (hash.startsWith("anchors")) {
+    renderBrowse(hash);
+    return;
+  }
+  if (state.session.role === "admin") renderAdmin();
+  else renderUser();
 }
 
 function stopDash() {
@@ -84,164 +189,248 @@ function stopDash() {
 async function logout() {
   await api("/api/logout", { method: "POST" });
   location.hash = "";
-  renderGate({ setup: false });
+  state.session = { setup: false, claim: false, authed: false };
+  renderGate(state.session);
 }
 
-function renderApp() {
-  document.body.classList.remove("browse");
-  app.innerHTML = `
-    <header>
-      <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
-      <div class="row">
-        <button id="browse" type="button">Browse files</button>
-        <button id="logout" class="danger" type="button">Sign out</button>
-      </div>
+function shell(inner, tab) {
+  const admin = state.session.role === "admin";
+  const tabs = admin
+    ? `<nav class="tabs" aria-label="Hub">
+        <button type="button" data-tab="dashboard" ${tab === "dashboard" ? 'aria-current="page"' : ""}>Dashboard</button>
+        <button type="button" data-tab="anchors" ${tab === "anchors" ? 'aria-current="page"' : ""}>Anchors</button>
+      </nav>`
+    : "";
+  const bottom = admin
+    ? `<nav class="bottom" aria-label="Hub">
+        <button type="button" data-tab="dashboard">Dashboard</button>
+        <button type="button" data-tab="anchors">Anchors</button>
+      </nav>`
+    : "";
+  return `<div class="shell">
+    <header class="top">
+      <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22">sinkd</div>
+      ${tabs}
+      <span class="spacer"></span>
+      <span id="disk-line" class="disk-line"></span>
+      <span class="muted">${esc(state.session.user || "")}</span>
+      <button id="logout" type="button">Sign out</button>
     </header>
-    <section>
-      <h2>Hub</h2>
-      <div id="stats" class="row muted">Loading…</div>
-    </section>
-    <section>
-      <h2>Add a device</h2>
-      <p class="muted">The code lasts 10 minutes. Paste the link into <code>sinkd pair</code>, or scan it.</p>
-      <p><button id="pair" class="primary" type="button">New pair code</button></p>
-      <div id="pair-out"></div>
-    </section>
-    <section>
-      <h2>Devices</h2>
-      <div id="devices"></div>
-    </section>
-    <section>
-      <h2>Anchors</h2>
-      <div id="anchors"></div>
-    </section>
-    <section>
-      <h2>Recent syncs</h2>
-      <div id="events"></div>
-    </section>`;
-  app.querySelector("#browse").onclick = () => {
-    location.hash = "browse";
-  };
+    ${inner}
+    ${bottom}
+  </div>`;
+}
+
+function bindShell() {
   app.querySelector("#logout").onclick = logout;
-  app.querySelector("#pair").onclick = makePair;
-  loadDash();
+  for (const button of app.querySelectorAll("[data-tab]")) {
+    button.onclick = () => {
+      location.hash = button.dataset.tab === "anchors" ? "anchors" : "";
+    };
+  }
+}
+
+async function renderAdmin() {
+  document.body.className = "";
+  app.innerHTML = shell(`<div class="page" id="dash">Loading…</div>`, "dashboard");
+  bindShell();
+  await loadDash();
   stopDash();
   window.__sinkdDash = setInterval(loadDash, 5000);
 }
 
+async function renderUser() {
+  document.body.className = "";
+  await renderBrowse();
+}
+
 async function loadDash() {
-  let data;
+  const root = app.querySelector("#dash");
+  if (!root) return;
+  const active = document.activeElement;
+  const keep = active && root.contains(active) ? active.id : "";
+  const scroll = root.scrollTop;
   try {
-    data = await api("/api/dashboard");
+    state.dash = await api("/api/dashboard");
+    state.error = "";
   } catch (error) {
-    if (error.message !== "login") app.querySelector("#stats").textContent = error.message;
+    if (error.message === "login") return;
+    state.error = error.message;
+  }
+  if (!app.querySelector("#dash")) return;
+  paintDash();
+  root.scrollTop = scroll;
+  if (keep) app.querySelector(`#${keep}`)?.focus();
+}
+
+function paintDash() {
+  const root = app.querySelector("#dash");
+  const data = state.dash;
+  if (!data) {
+    root.innerHTML = `<p class="error">${esc(state.error || "Could not load the hub.")}</p>`;
     return;
   }
   const disk = data.disk;
-  const stats = app.querySelector("#stats");
-  if (!stats) return;
-  stats.innerHTML = `
-    <div class="stat"><b>${esc(bytes(disk.total - disk.free))}</b><span class="muted">used of ${esc(bytes(disk.total))}</span></div>
-    <div class="stat"><b>${esc(bytes(disk.free))}</b><span class="muted">free</span></div>
-    <div class="stat"><b>${esc(data.folders)}</b><span class="muted">folders</span></div>
-    <div class="stat"><b>${esc(data.files)}</b><span class="muted">files</span></div>`;
-  app.querySelector("#devices").innerHTML = table(
-    ["Device", ""],
-    data.devices.map((device) => [
-      `${esc(device.id)} <span class="muted">${device.online ? "online" : "offline"}</span>`,
-      `<button class="danger" data-revoke="${esc(device.id)}" type="button">Revoke</button>`,
-    ]),
-  );
-  app.querySelector("#anchors").innerHTML = table(
-    ["Anchor", "Path", "Size", "Syncing", ""],
-    data.anchors.map((anchor) => {
-      const syncing = anchor.syncing || [];
-      return [
-        esc(anchor.key),
-        esc(anchor.path),
-        `<span class="size">${esc(bytes(anchor.bytes))} · ${esc(anchor.folders)} folders${anchor.share ? " · shared" : ""}</span>`,
-        syncing.length
-          ? esc(syncing.join(", "))
-          : `<span class="muted">No device is syncing this</span>`,
-        syncing.length
-          ? ""
-          : `<button class="danger" data-delete="${esc(anchor.key)}" data-path="${esc(anchor.path)}" type="button">Delete from hub</button>`,
-      ];
-    }),
-  );
-  app.querySelector("#events").innerHTML = data.events.length
-    ? table(
-        ["When", "Anchor", "By"],
-        data.events.map((event) => [
-          esc(new Date(event.at * 1000).toLocaleString()),
-          esc(event.anchor_key),
-          esc(event.writer),
-        ]),
-      )
-    : `<p class="muted">No syncs yet.</p>`;
-  for (const button of app.querySelectorAll("[data-revoke]")) {
-    button.onclick = async () => {
-      if (!confirm(`Revoke ${button.dataset.revoke}? Its watch list is cleared.`)) return;
-      await api(`/api/devices?id=${encodeURIComponent(button.dataset.revoke)}`, { method: "DELETE" });
-      loadDash();
-    };
+  setDiskLine(`${bytes(disk.free)} free of ${bytes(disk.total)}`);
+  const users = (data.users || [])
+    .map((row) => `<div><b>${esc(bytes(row.bytes))}</b><span>${esc(row.user || "unknown")}</span></div>`)
+    .join("");
+  root.innerHTML = `
+    ${state.error ? `<p class="error">${esc(state.error)}</p>` : ""}
+    <div class="disk">
+      <div><b>${esc(bytes(disk.total - disk.free))}</b><span>used of ${esc(bytes(disk.total))}</span></div>
+      <div><b>${esc(bytes(disk.free))}</b><span>free</span></div>
+      ${users}
+    </div>
+    <section class="block">
+      <h2>Add a device</h2>
+      <p class="muted">The code lasts 10 minutes. Scan it, or copy the link onto the other computer.</p>
+      <p><button id="pair" class="primary" type="button">New pair link</button></p>
+      <div id="pair-out">${pairHtml()}</div>
+    </section>
+    <section class="block">
+      <h2>Devices</h2>
+      ${deviceTable(data.devices || [])}
+    </section>
+    <section class="block">
+      <h2>Anchors</h2>
+      <p class="muted">An anchor is a folder that sinkd keeps the same on your computers.</p>
+      ${anchorTable(data.anchors || [])}
+    </section>
+    <section class="block">
+      <h2>Recent syncs</h2>
+      <p class="muted">Since the hub last started.</p>
+      ${eventTable(data)}
+    </section>`;
+  root.querySelector("#pair").onclick = makePair;
+  for (const button of root.querySelectorAll("[data-revoke]")) {
+    button.onclick = () => confirmAction(
+      `Remove ${button.dataset.name}? That computer stops syncing.`,
+      async () => {
+        await api(`/api/devices?id=${encodeURIComponent(button.dataset.revoke)}`, { method: "DELETE" });
+        loadDash();
+      },
+    );
   }
-  for (const button of app.querySelectorAll("[data-delete]")) {
-    button.onclick = async () => {
-      if (!confirm(`Delete ${button.dataset.path} from the hub? This deletes the hub files. A device that adds the folder again will copy it back.`)) return;
-      await api(`/api/anchors?key=${encodeURIComponent(button.dataset.delete)}`, { method: "DELETE" });
-      loadDash();
-    };
+  for (const button of root.querySelectorAll("[data-delete]")) {
+    button.onclick = () => confirmAction(
+      `Delete the hub copy of ${button.dataset.path}? A computer that adds the anchor again will copy it back.`,
+      async () => {
+        await api(`/api/anchors?key=${encodeURIComponent(button.dataset.delete)}`, { method: "DELETE" });
+        loadDash();
+      },
+    );
   }
+  const copy = root.querySelector("#copy-link");
+  if (copy) copy.onclick = () => navigator.clipboard.writeText(state.pair.uri);
 }
 
-function table(heads, rows) {
-  if (!rows.length) return `<p class="muted">None.</p>`;
-  return `<table><thead><tr>${heads.map((head) => `<th>${head}</th>`).join("")}</tr></thead><tbody>
-    ${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}
+function pairHtml() {
+  if (!state.pair) return "";
+  return `<div class="pair-box">
+    <p>Code <b>${esc(state.pair.code)}</b></p>
+    <p><button id="copy-link" type="button">Copy link</button></p>
+    <p class="fp">${esc(state.pair.uri)}</p>
+    <div class="qr">${state.pair.svg}</div>
+    <p class="muted">Fingerprint</p>
+    <p class="fp">${esc(state.pair.fingerprint)}</p>
+    <p id="pair-wait" class="muted">Waiting for the device…</p>
+  </div>`;
+}
+
+function deviceTable(devices) {
+  if (!devices.length) return `<p class="muted">No devices yet.</p>`;
+  return `<table><thead><tr><th>Device</th><th>User</th><th>Status</th><th></th></tr></thead><tbody>
+    ${devices.map((device) => `<tr>
+      <td>${esc(deviceName(device))}</td>
+      <td>${esc(device.user || "")}</td>
+      <td>${device.online ? "Online" : "Offline"}<div class="muted">${esc(when(device.last_seen))}</div></td>
+      <td class="actions"><button class="danger" type="button" data-revoke="${esc(device.id)}" data-name="${esc(deviceName(device))}">Remove device</button></td>
+    </tr>`).join("")}
+  </tbody></table>`;
+}
+
+function anchorTable(anchors) {
+  if (!anchors.length) return `<p class="muted">No anchors yet.</p>`;
+  return `<table><thead><tr><th>Anchor</th><th>User</th><th>Size</th><th>Syncing</th><th></th></tr></thead><tbody>
+    ${anchors.map((anchor) => {
+      const syncing = anchor.syncing || [];
+      const blocked = syncing.length
+        ? `<span class="muted">${esc(syncing.join(", "))} still syncing</span>`
+        : `<button class="danger" type="button" data-delete="${esc(anchor.key)}" data-path="${esc(anchor.path)}">Delete hub copy</button>`;
+      return `<tr>
+        <td>${esc(anchor.path)}</td>
+        <td>${esc(anchor.user || "")}</td>
+        <td>${esc(bytes(anchor.bytes))}</td>
+        <td>${syncing.length ? esc(syncing.join(", ")) : `<span class="muted">No device is syncing this</span>`}</td>
+        <td class="actions">${blocked}</td>
+      </tr>`;
+    }).join("")}
+  </tbody></table>`;
+}
+
+function eventTable(data) {
+  if (!data.events.length) return `<p class="muted">No syncs yet.</p>`;
+  const paths = new Map((data.anchors || []).map((anchor) => [anchor.key, anchor.path]));
+  return `<table><thead><tr><th>When</th><th>Anchor</th><th>Device</th></tr></thead><tbody>
+    ${data.events.map((event) => `<tr>
+      <td>${esc(when(event.at))}</td>
+      <td>${esc(paths.get(event.anchor_key) || event.anchor_key)}</td>
+      <td>${esc(event.host || event.writer)}</td>
+    </tr>`).join("")}
   </tbody></table>`;
 }
 
 async function makePair() {
-  const out = app.querySelector("#pair-out");
   const button = app.querySelector("#pair");
   button.disabled = true;
   try {
-    const pair = await api("/api/pair", { method: "POST" });
-    out.innerHTML = `
-      <p>Code <b>${esc(pair.code)}</b></p>
-      <p class="muted">${esc(pair.uri)}</p>
-      <div class="qr">${pair.svg}</div>
-      <p id="pair-wait" class="muted">Waiting for the device…</p>`;
+    state.pair = await api("/api/pair", { method: "POST" });
+    paintDash();
     if (window.__sinkdPair) window.__sinkdPair.close();
     const events = new EventSource("/api/pair/events");
     window.__sinkdPair = events;
     events.onmessage = () => {
-      app.querySelector("#pair-wait").textContent = "Paired.";
-      app.querySelector("#pair-wait").className = "ok";
+      const wait = app.querySelector("#pair-wait");
+      if (wait) {
+        wait.textContent = "Paired.";
+        wait.className = "ok";
+      }
       events.close();
       loadDash();
     };
     events.addEventListener("timeout", () => {
-      app.querySelector("#pair-wait").textContent = "Code expired.";
+      const wait = app.querySelector("#pair-wait");
+      if (wait) wait.textContent = "Code expired. Make a new pair link.";
       events.close();
     });
   } catch (error) {
-    if (error.message !== "login") out.innerHTML = `<p class="error">${esc(error.message)}</p>`;
-  } finally {
-    button.disabled = false;
+    if (error.message !== "login") state.error = error.message;
+    paintDash();
   }
 }
 
-const browse = {
-  anchors: [],
-  group: null,
-  key: null,
-  dir: "",
-  row: null,
-  listings: new Map(),
-  error: "",
-};
+function confirmAction(text, run) {
+  const dialog = document.createElement("dialog");
+  dialog.innerHTML = `<p>${esc(text)}</p><div class="row"><button type="button" data-no>Cancel</button><button class="danger" type="button" data-yes>Continue</button></div>`;
+  document.body.append(dialog);
+  dialog.querySelector("[data-no]").onclick = () => dialog.close();
+  dialog.querySelector("[data-yes]").onclick = async () => {
+    dialog.close();
+    try {
+      await run();
+    } catch (error) {
+      if (error.message !== "login") {
+        state.error = error.message;
+        if (app.querySelector("#dash")) paintDash();
+      }
+    }
+  };
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.showModal();
+}
+
+const browse = state.browse;
 
 function groupName(anchor) {
   return anchor.share ? "share" : anchor.user || "unknown";
@@ -249,11 +438,7 @@ function groupName(anchor) {
 
 function groups() {
   const names = [...new Set(browse.anchors.map(groupName))];
-  names.sort((a, b) => {
-    if (a === "share") return 1;
-    if (b === "share") return -1;
-    return a.localeCompare(b);
-  });
+  names.sort((a, b) => a.localeCompare(b));
   return names;
 }
 
@@ -268,79 +453,96 @@ function storePath(key, dir) {
   return dir ? `${key}/${dir}` : key;
 }
 
+async function renderBrowse() {
+  stopDash();
+  document.body.className = "";
+  const admin = state.session.role === "admin";
+  app.innerHTML = shell(`
+    <div class="crumbs">
+      <button id="up" type="button" aria-label="Up" title="Up">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m5 12 7-7 7 7"></path>
+          <path d="M12 19V5"></path>
+        </svg>
+      </button>
+      <div id="crumb-trail" class="crumb-trail"></div>
+    </div>
+    <div class="cols">
+      <div id="parent" class="col parent" tabindex="0"></div>
+      <div id="current" class="col current" tabindex="0"></div>
+      <div id="preview" class="col preview"></div>
+    </div>`, "anchors");
+  bindShell();
+  app.querySelector("#up").onclick = up;
+  try {
+    if (admin) {
+      const data = await api("/api/dashboard");
+      browse.anchors = data.anchors || [];
+      setDiskLine(`${bytes(data.disk.free)} free of ${bytes(data.disk.total)}`);
+    } else {
+      state.home = await api("/api/home");
+      browse.anchors = state.home.anchors || [];
+      setDiskLine(`${bytes(state.home.disk.free)} free on the hub. Your anchors use ${bytes(state.home.bytes)}.`);
+    }
+    browse.error = "";
+  } catch (error) {
+    if (error.message === "login") return;
+    browse.error = error.message;
+  }
+  if (!admin && groups().length === 1) browse.group = groups()[0];
+  await paintBrowse();
+}
+
 function crumbs() {
-  const parts = [{ label: "hub", jump: "root" }];
-  if (!browse.group) return parts;
-  parts.push({ label: browse.group, jump: "group" });
+  const parts = [];
+  if (state.session.role === "admin") parts.push({ label: "hub", jump: "root" });
+  if (!browse.group) return parts.length ? parts : [{ label: "anchors", jump: "root" }];
+  if (state.session.role === "admin") parts.push({ label: browse.group, jump: "group" });
   if (!browse.key) return parts;
   const anchor = browse.anchors.find((row) => row.key === browse.key);
   parts.push({ label: anchor ? anchor.path : browse.key, jump: "anchor" });
   if (browse.dir) {
     const bits = browse.dir.split("/");
-    bits.forEach((bit, i) => {
-      parts.push({ label: bit, jump: `dir:${bits.slice(0, i + 1).join("/")}` });
-    });
+    bits.forEach((bit, i) => parts.push({ label: bit, jump: `dir:${bits.slice(0, i + 1).join("/")}` }));
   }
   return parts;
 }
 
 function jump(where) {
   if (where === "root" || where === "group") {
-    browse.row = browse.group;
-    browse.group = null;
     browse.key = null;
     browse.dir = "";
+    if (where === "root") browse.group = state.session.role === "admin" ? null : browse.group;
   } else if (where === "anchor") {
-    const anchor = browse.anchors.find((item) => item.key === browse.key);
-    browse.row = anchor ? anchor.path : browse.row;
-    browse.key = null;
     browse.dir = "";
   } else if (where.startsWith("dir:")) {
-    const bits = where.slice(4).split("/");
-    browse.row = bits.pop();
-    browse.dir = bits.join("/");
+    browse.dir = where.slice(4);
   }
+  browse.row = null;
   paintBrowse();
+}
+
+function setDiskLine(text) {
+  const line = app.querySelector("#disk-line");
+  if (line) line.textContent = text;
+}
+
+function canGoUp() {
+  if (browse.dir || browse.key) return true;
+  return state.session.role === "admin" && !!browse.group;
 }
 
 function up() {
   if (browse.dir) {
     const bits = browse.dir.split("/");
-    browse.row = bits.pop();
+    bits.pop();
     browse.dir = bits.join("/");
   } else if (browse.key) {
-    const anchor = browse.anchors.find((row) => row.key === browse.key);
-    browse.row = anchor ? anchor.path : browse.key;
     browse.key = null;
-  } else if (browse.group) {
-    browse.row = browse.group;
+  } else if (browse.group && state.session.role === "admin") {
     browse.group = null;
   }
-  paintBrowse();
-}
-
-function openRow(name) {
-  if (!narrow()) {
-    browse.row = name;
-    paintBrowse();
-    return;
-  }
-  if (!browse.group) {
-    browse.group = name;
-    browse.row = null;
-  } else if (!browse.key) {
-    const anchor = anchorsOf(browse.group).find((row) => row.path === name);
-    if (!anchor) return;
-    browse.key = anchor.key;
-    browse.dir = "";
-    browse.row = null;
-  } else {
-    const listing = browse.listings.get(storePath(browse.key, browse.dir));
-    const entry = listing && listing.entries.find((row) => row.name === name);
-    if (!entry || !entry.dir) return;
-    browse.dir = browse.dir ? `${browse.dir}/${name}` : name;
-    browse.row = null;
-  }
+  browse.row = null;
   paintBrowse();
 }
 
@@ -360,15 +562,13 @@ async function listing(path) {
 
 function fileRows(entries, selected, empty) {
   if (!entries.length) return `<p class="muted pad">${esc(empty)}</p>`;
-  return entries
-    .map((entry) => {
-      const name = entry.name || entry.path;
-      const on = name === selected ? " on" : "";
-      const mark = entry.dir ? "/" : "";
-      const size = entry.dir || entry.size == null ? "" : `<span class="muted">${esc(bytes(entry.size))}</span>`;
-      return `<button type="button" class="file${on}" data-name="${esc(name)}"><span>${esc(name)}${mark}</span>${size}</button>`;
-    })
-    .join("");
+  return entries.map((entry) => {
+    const name = entry.name || entry.path;
+    const on = name === selected ? " on" : "";
+    const mark = entry.dir ? "/" : "";
+    const size = entry.dir || entry.size == null ? "" : `<span class="muted">${esc(bytes(entry.size))}</span>`;
+    return `<button type="button" class="file${on}" data-name="${esc(name)}"><span>${esc(name)}${mark}</span>${size}</button>`;
+  }).join("");
 }
 
 function bindColumn(root, onSelect, onOpen) {
@@ -382,293 +582,162 @@ function narrow() {
   return window.matchMedia("(max-width: 800px)").matches;
 }
 
-const IMAGE_CAP = 50 * 1024 * 1024;
-const TEXT_CAP = 2 * 1024 * 1024;
+let paintGen = 0;
+
+async function paintBrowse() {
+  const gen = ++paintGen;
+  const crumbsEl = app.querySelector("#crumb-trail");
+  const upEl = app.querySelector("#up");
+  const parentEl = app.querySelector("#parent");
+  const currentEl = app.querySelector("#current");
+  const previewEl = app.querySelector("#preview");
+  if (!crumbsEl || !currentEl) return;
+  if (upEl) upEl.disabled = !canGoUp();
+  crumbsEl.innerHTML = crumbs().map((part, i) => {
+    const sep = i === 0 ? "" : `<span class="sep">/</span>`;
+    return `${sep}<button type="button" data-jump="${esc(part.jump)}">${esc(part.label)}</button>`;
+  }).join("");
+  for (const button of crumbsEl.querySelectorAll("[data-jump]")) {
+    button.onclick = () => jump(button.dataset.jump);
+  }
+  if (browse.error) {
+    currentEl.innerHTML = `<p class="error pad">${esc(browse.error)}</p>`;
+    return;
+  }
+  if (!browse.anchors.length) {
+    currentEl.innerHTML = `<p class="muted pad">No anchors yet. An anchor is a folder that sinkd keeps the same on your computers.</p>`;
+    parentEl.innerHTML = "";
+    previewEl.innerHTML = "";
+    return;
+  }
+  if (!browse.group) {
+    const names = groups().map((name) => ({ name, dir: true }));
+    parentEl.innerHTML = "";
+    currentEl.innerHTML = fileRows(names, browse.row, "No users yet.");
+    bindColumn(currentEl, (name) => { browse.row = name; paintBrowse(); }, (name) => {
+      browse.group = name;
+      browse.row = null;
+      paintBrowse();
+    });
+    previewEl.innerHTML = `<p class="muted pad">Select a user</p>`;
+    return;
+  }
+  if (!browse.key) {
+    const rows = anchorsOf(browse.group).map((anchor) => ({ name: anchor.path, dir: true }));
+    parentEl.innerHTML = state.session.role === "admin"
+      ? fileRows(groups().map((name) => ({ name, dir: true })), browse.group, "")
+      : "";
+    bindColumn(parentEl, (name) => { browse.group = name; browse.row = null; paintBrowse(); }, (name) => {
+      browse.group = name;
+      browse.row = null;
+      paintBrowse();
+    });
+    currentEl.innerHTML = fileRows(rows, browse.row, "No anchors yet.");
+    bindColumn(currentEl, (name) => { browse.row = name; paintBrowse(); }, openAnchor);
+    previewEl.innerHTML = `<p class="muted pad">Select an anchor. An anchor is a folder that sinkd keeps the same on your computers.</p>`;
+    return;
+  }
+  const here = storePath(browse.key, browse.dir);
+  const data = await listing(here);
+  if (gen !== paintGen) return;
+  currentEl.innerHTML = data.error ? `<p class="error pad">${esc(data.error)}</p>` : fileRows(data.entries, browse.row, "Empty folder");
+  bindColumn(currentEl, (name) => { browse.row = name; paintBrowse(); }, openEntry);
+  const entry = data.entries.find((row) => row.name === browse.row);
+  if (!entry) {
+    previewEl.innerHTML = `<p class="muted pad">Select a file</p>`;
+    parentEl.innerHTML = "";
+    return;
+  }
+  if (entry.dir) {
+    const peek = await listing(storePath(browse.key, browse.dir ? `${browse.dir}/${entry.name}` : entry.name));
+    if (gen !== paintGen) return;
+    previewEl.innerHTML = peek.error ? `<p class="error pad">${esc(peek.error)}</p>` : fileRows(peek.entries, null, "Empty folder");
+    bindColumn(previewEl, openPeek, openPeek);
+    return;
+  }
+  await showFile(previewEl, entry, storePath(browse.key, browse.dir ? `${browse.dir}/${entry.name}` : entry.name), gen);
+}
+
+function openAnchor(path) {
+  const anchor = anchorsOf(browse.group).find((row) => row.path === path);
+  if (!anchor) return;
+  browse.key = anchor.key;
+  browse.dir = "";
+  browse.row = null;
+  paintBrowse();
+}
+
+function openEntry(name) {
+  const listingNow = browse.listings.get(storePath(browse.key, browse.dir));
+  const entry = listingNow && listingNow.entries.find((row) => row.name === name);
+  if (entry && entry.dir) {
+    browse.dir = browse.dir ? `${browse.dir}/${name}` : name;
+    browse.row = null;
+    paintBrowse();
+    return;
+  }
+  browse.row = name;
+  paintBrowse();
+}
+
+function openPeek(name) {
+  if (!browse.row) return;
+  browse.dir = browse.dir ? `${browse.dir}/${browse.row}` : browse.row;
+  browse.row = name;
+  paintBrowse();
+}
+
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]);
-const TEXT_EXT = new Set([
-  "txt", "log", "conf", "cfg", "md", "markdown",
-  "rs", "ts", "tsx", "js", "jsx", "py", "go", "c", "h", "cpp", "java", "toml",
-  "json", "yaml", "yml", "css", "sh", "rb", "php", "swift", "kt",
-  "sql", "zig", "nix",
-]);
+const TEXT_EXT = new Set(["txt", "log", "conf", "cfg", "md", "markdown", "rs", "ts", "js", "py", "go", "toml", "json", "yaml", "yml", "css", "sh"]);
 
 function extOf(name) {
   const i = name.lastIndexOf(".");
   return i < 0 ? "" : name.slice(i + 1).toLowerCase();
 }
 
-async function showFile(previewEl, currentEl, entry, path, gen) {
-  const download = `<a class="primary-link" href="/api/files/raw?path=${encodeURIComponent(path)}">Download</a>`;
-  previewEl.innerHTML = `
-    <div class="preview-file">
-      <p><b>${esc(entry.name)}</b></p>
-      <p class="muted">${esc(bytes(entry.size))}</p>
-      <p>${download}</p>
-      <div id="preview-body"></div>
-    </div>`;
-  if (narrow()) {
-    currentEl.insertAdjacentHTML("beforeend", `<p class="pad">${download}</p>`);
-  }
+async function showFile(previewEl, entry, path, gen) {
+  const download = `<a href="/api/files/raw?path=${encodeURIComponent(path)}">Download</a>`;
+  previewEl.innerHTML = `<div class="preview-file"><p><b>${esc(entry.name)}</b></p><p class="muted">${esc(bytes(entry.size))}</p><p>${download}</p><div id="preview-body"></div></div>`;
   const body = previewEl.querySelector("#preview-body");
   const ext = extOf(entry.name);
-  if (IMAGE_EXT.has(ext) && entry.size <= IMAGE_CAP) {
+  if (IMAGE_EXT.has(ext) && entry.size <= 50 * 1024 * 1024) {
     body.innerHTML = `<img alt="${esc(entry.name)}" src="/api/files/raw?path=${encodeURIComponent(path)}&inline=true">`;
     return;
   }
-  if (!TEXT_EXT.has(ext) || entry.size > TEXT_CAP) return;
-  body.innerHTML = `<p class="muted">Loading...</p>`;
-  try {
-    const res = await fetch(`/api/files/raw?path=${encodeURIComponent(path)}`, { credentials: "same-origin" });
-    if (gen !== paintGen) return;
-    if (!res.ok) {
-      body.innerHTML = "";
-      return;
-    }
-    const buf = await res.arrayBuffer();
-    if (gen !== paintGen) return;
-    const raw = new Uint8Array(buf);
-    if (raw.includes(0)) {
-      body.innerHTML = "";
-      return;
-    }
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
-    body.innerHTML = `<pre>${esc(text)}</pre>`;
-  } catch {
-    if (gen === paintGen) body.innerHTML = "";
-  }
-}
-
-function pickCurrent(name) {
-  if (narrow()) {
-    if (!browse.key) {
-      openRow(name);
-      return;
-    }
-    const listing = browse.listings.get(storePath(browse.key, browse.dir));
-    const entry = listing && listing.entries.find((row) => row.name === name);
-    if (entry && entry.dir) {
-      openRow(name);
-      return;
-    }
-  }
-  browse.row = name;
-  paintBrowse();
-}
-
-async function renderBrowse() {
-  document.body.classList.add("browse");
-  stopDash();
-  app.innerHTML = `
-    <header class="browse-bar">
-      <h1 class="brand"><img src="/favicon.svg" alt="" width="24" height="24">sinkd</h1>
-      <button id="up" type="button" aria-label="Up">↑</button>
-      <div class="row">
-        <button id="home" type="button">Dashboard</button>
-        <button id="logout" class="danger" type="button">Sign out</button>
-      </div>
-    </header>
-    <div id="crumbs" class="crumbs"></div>
-    <div class="cols">
-      <div id="parent" class="col parent"></div>
-      <div id="current" class="col current"></div>
-      <div id="preview" class="col preview"></div>
-    </div>`;
-  app.querySelector("#home").onclick = () => {
-    location.hash = "";
-  };
-  app.querySelector("#logout").onclick = logout;
-  app.querySelector("#up").onclick = up;
-  try {
-    const data = await api("/api/dashboard");
-    browse.anchors = data.anchors || [];
-    browse.error = "";
-  } catch (error) {
-    if (error.message === "login") return;
-    browse.error = error.message;
-  }
-  await paintBrowse();
-}
-
-let paintGen = 0;
-
-async function paintBrowse() {
-  const gen = ++paintGen;
-  const crumbsEl = app.querySelector("#crumbs");
-  const parentEl = app.querySelector("#parent");
-  const currentEl = app.querySelector("#current");
-  const previewEl = app.querySelector("#preview");
-  const upBtn = app.querySelector("#up");
-  if (!crumbsEl || !currentEl) return;
-  crumbsEl.innerHTML = crumbs()
-    .map((part, i) => {
-      const sep = i === 0 || part.label.startsWith("/") ? "" : `<span class="sep">/</span>`;
-      const kind = part.jump === "root" ? "hub" : part.jump === "group" ? "user" : "path";
-      return `${sep}<button type="button" class="${kind}" data-jump="${esc(part.jump)}">${esc(part.label)}</button>`;
-    })
-    .join("");
-  for (const button of crumbsEl.querySelectorAll("[data-jump]")) {
-    button.onclick = () => jump(button.dataset.jump);
-  }
-  upBtn.disabled = !browse.group;
-  if (browse.error) {
-    currentEl.innerHTML = `<p class="error pad">${esc(browse.error)}</p>`;
-    parentEl.innerHTML = "";
-    previewEl.innerHTML = "";
-    return;
-  }
-  if (!browse.anchors.length) {
-    currentEl.innerHTML = `<p class="muted pad">No anchors yet.</p>`;
-    parentEl.innerHTML = "";
-    previewEl.innerHTML = `<p class="muted pad">Select a file</p>`;
-    return;
-  }
-
-  if (!browse.group) {
-    const names = groups().map((name) => ({ name, dir: true }));
-    parentEl.innerHTML = `<p class="root pad">hub</p>`;
-    currentEl.innerHTML = fileRows(names, browse.row, "No users yet.");
-    bindColumn(currentEl, pickCurrent, openRow);
-    await paintPreview(previewEl, browse.row ? anchorsOf(browse.row).map((anchor) => ({
-      name: anchor.path,
-      dir: true,
-    })) : null, "Select a user");
-    return;
-  }
-
-  if (!browse.key) {
-    const names = groups().map((name) => ({ name, dir: true }));
-    parentEl.innerHTML = fileRows(names, browse.group, "");
-    bindColumn(parentEl, (name) => {
-      browse.group = null;
-      browse.key = null;
-      browse.dir = "";
-      browse.row = name;
-      paintBrowse();
-    }, (name) => {
-      browse.group = null;
-      browse.key = null;
-      browse.dir = "";
-      browse.row = name;
-      paintBrowse();
-    });
-    const rows = anchorsOf(browse.group).map((anchor) => ({ name: anchor.path, dir: true }));
-    currentEl.innerHTML = fileRows(rows, browse.row, "No anchors for this user.");
-    bindColumn(currentEl, pickCurrent, openRow);
-    const selected = anchorsOf(browse.group).find((anchor) => anchor.path === browse.row);
-    if (!selected) {
-      previewEl.innerHTML = `<p class="muted pad">Select a path</p>`;
-      return;
-    }
-    const data = await listing(selected.key);
-    if (gen !== paintGen || browse.key || browse.row !== selected.path) return;
-    await paintPreview(previewEl, data.error ? null : data.entries, data.error || "Empty folder");
-    return;
-  }
-
-  const here = storePath(browse.key, browse.dir);
-  const parentDir = browse.dir.includes("/") ? browse.dir.slice(0, browse.dir.lastIndexOf("/")) : "";
-  if (browse.dir) {
-    const parent = await listing(storePath(browse.key, parentDir));
-    if (gen !== paintGen) return;
-    const selected = browse.dir.split("/").pop();
-    parentEl.innerHTML = parent.error
-      ? `<p class="error pad">${esc(parent.error)}</p>`
-      : fileRows(parent.entries, selected, "Empty folder");
-    bindColumn(parentEl, (name) => {
-      browse.dir = parentDir;
-      browse.row = name;
-      paintBrowse();
-    }, (name) => {
-      browse.dir = parentDir;
-      browse.row = name;
-      paintBrowse();
-    });
-  } else {
-    const rows = anchorsOf(browse.group).map((anchor) => ({ name: anchor.path, dir: true }));
-    const selected = browse.anchors.find((anchor) => anchor.key === browse.key);
-    parentEl.innerHTML = fileRows(rows, selected ? selected.path : "", "");
-    bindColumn(parentEl, (name) => {
-      browse.key = null;
-      browse.dir = "";
-      browse.row = name;
-      paintBrowse();
-    }, (name) => {
-      browse.key = null;
-      browse.dir = "";
-      browse.row = name;
-      paintBrowse();
-    });
-  }
-
-  const data = await listing(here);
-  if (gen !== paintGen || storePath(browse.key, browse.dir) !== here) return;
-  currentEl.innerHTML = data.error
-    ? `<p class="error pad">${esc(data.error)}</p>`
-    : fileRows(data.entries, browse.row, "Empty folder");
-  bindColumn(currentEl, pickCurrent, openRow);
-
-  const entry = data.entries.find((row) => row.name === browse.row);
-  if (!entry) {
-    previewEl.innerHTML = `<p class="muted pad">Select a file</p>`;
-    return;
-  }
-  if (entry.dir) {
-    const folder = storePath(browse.key, browse.dir ? `${browse.dir}/${entry.name}` : entry.name);
-    const peek = await listing(folder);
-    if (gen !== paintGen || browse.row !== entry.name) return;
-    await paintPreview(previewEl, peek.error ? null : peek.entries, peek.error || "Empty folder", entry.name);
-    return;
-  }
-  const path = storePath(browse.key, browse.dir ? `${browse.dir}/${entry.name}` : entry.name);
-  await showFile(previewEl, currentEl, entry, path, gen);
-}
-
-async function paintPreview(root, entries, empty, title) {
-  if (!entries) {
-    root.innerHTML = `<p class="muted pad">${esc(empty)}</p>`;
-    return;
-  }
-  const head = title ? `<p class="pad"><b>${esc(title)}</b></p>` : "";
-  root.innerHTML = head + fileRows(entries, null, empty);
-  const center = (name) => {
-    if (!browse.group && browse.row) {
-      browse.group = browse.row;
-      browse.row = name;
-      paintBrowse();
-      return;
-    }
-    if (!browse.key && browse.group && browse.row) {
-      const anchor = anchorsOf(browse.group).find((row) => row.path === browse.row);
-      if (!anchor) return;
-      browse.key = anchor.key;
-      browse.dir = "";
-      browse.row = name;
-      paintBrowse();
-      return;
-    }
-    if (!browse.row) return;
-    browse.dir = browse.dir ? `${browse.dir}/${browse.row}` : browse.row;
-    browse.row = name;
-    paintBrowse();
-  };
-  bindColumn(root, center, center);
+  if (!TEXT_EXT.has(ext) || entry.size > 2 * 1024 * 1024) return;
+  const res = await fetch(`/api/files/raw?path=${encodeURIComponent(path)}`, { credentials: "same-origin" });
+  if (gen !== paintGen || !res.ok) return;
+  const text = await res.text();
+  if (gen !== paintGen) return;
+  body.innerHTML = `<pre>${esc(text)}</pre>`;
 }
 
 window.addEventListener("hashchange", () => {
-  fetch("/api/session")
-    .then((res) => res.json())
-    .then((session) => {
-      if (session.authed) route();
-      else renderGate(session);
-    });
+  if (state.session && state.session.authed) route();
 });
 
-fetch("/api/session")
-  .then((res) => res.json())
-  .then((session) => {
-    if (session.authed) route();
-    else renderGate(session);
-  })
-  .catch((error) => {
-    app.textContent = error.message;
-  });
+window.addEventListener("keydown", (event) => {
+  if (!location.hash.startsWith("#anchors")) return;
+  const current = app.querySelector("#current");
+  if (!current) return;
+  const rows = [...current.querySelectorAll("[data-name]")];
+  if (!rows.length) return;
+  const at = rows.findIndex((row) => row.dataset.name === browse.row);
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    browse.row = rows[Math.min(rows.length - 1, at + 1)].dataset.name;
+    paintBrowse();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    browse.row = rows[Math.max(0, at < 0 ? 0 : at - 1)].dataset.name;
+    paintBrowse();
+  } else if (event.key === "Enter" && browse.row) {
+    event.preventDefault();
+    if (!browse.key) openAnchor(browse.row);
+    else openEntry(browse.row);
+  }
+});
+
+boot().catch((error) => {
+  app.textContent = error.message;
+});

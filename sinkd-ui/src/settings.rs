@@ -1,9 +1,10 @@
 //! The settings page: everything in `client.toml`, plus pairing and the daemon switch.
 
+use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    button, column, container, row, rule, text, text_input, toggler, tooltip, Space,
+    button, column, container, row, stack, text, text_input, toggler, tooltip, Space,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 
 use crate::browser;
 use crate::browser::tip;
@@ -47,16 +48,10 @@ fn settings_body(app: &App) -> Element<'_, Message> {
         .push(keyboard(app))
         .push(pairing(app))
         .push(anchors(app))
-        .push(conflicts());
+        .push(conflicts())
+        .push(advanced(app));
 
-    let body = crate::pane::scroll(container(col).padding([16, 12]).center_x(Length::Fill));
-    let mut page = column![body];
-    if app.draft != app.saved || !app.new_anchor.trim().is_empty() {
-        page = page
-            .push(rule::horizontal(1).style(style::divider))
-            .push(save_bar(app));
-    }
-    page.into()
+    crate::pane::scroll(container(col).padding([16, 12]).center_x(Length::Fill))
 }
 
 fn stop_card(app: &App) -> Element<'_, Message> {
@@ -112,16 +107,22 @@ fn stop_card(app: &App) -> Element<'_, Message> {
 
 fn connection(app: &App) -> Element<'_, Message> {
     section(
-        "Connection",
-        "Hostname, IPv4, or IPv6 address. Leave a port empty to use the default.",
+        "Hub",
+        "Hostname, IPv4, or IPv6 address of the computer that holds the files.",
+        field(
+            "Address",
+            input("192.168.1.20", &app.draft.server, Message::Server),
+        ),
+    )
+}
+
+fn advanced(app: &App) -> Element<'_, Message> {
+    section(
+        "Advanced",
+        "Leave a port empty to use the default.",
         row![
             field(
-                "Server",
-                input("192.168.1.20", &app.draft.server, Message::Server)
-            )
-            .width(Length::FillPortion(2)),
-            field(
-                "Zenoh port",
+                "Sync port",
                 input("7447", &app.draft.zenoh_port, Message::Zenoh)
             )
             .width(Length::FillPortion(1)),
@@ -145,7 +146,7 @@ fn daemon(app: &App) -> Element<'_, Message> {
     };
     let detail = app.manager.detail();
     section(
-        "Sync client",
+        "This computer",
         &detail,
         row![
             dot(tone),
@@ -179,17 +180,16 @@ fn keyboard(app: &App) -> Element<'_, Message> {
 
 fn pairing(app: &App) -> Element<'_, Message> {
     let link =
-        app.code.trim().starts_with("sinkd://") || app.draft.server.trim().starts_with("sinkd://");
-    let ready =
-        !app.busy && (link || (!app.draft.server.trim().is_empty() && !app.code.trim().is_empty()));
+        app.pair_link.trim().starts_with("sinkd://") || app.code.trim().starts_with("sinkd://");
+    let ready = !app.busy
+        && app.pair_password.trim().len() >= 8
+        && (link || (!app.draft.server.trim().is_empty() && !app.code.trim().is_empty()));
     section(
         "Pairing",
-        "Paste a sinkd:// link from the hub, or type the code. Uses the server and pair port above.",
+        "Paste a sinkd:// link from the hub, or type the pair code. A pair code uses the hub address above.",
         column![
-            input("Code from the hub", &app.code, Message::Code).on_submit(Message::Pair),
-            input("Username", &app.pair_user, Message::PairUser),
-            input("Password", &app.pair_password, Message::PairPassword),
-            input("Hub fingerprint", &app.pair_fingerprint, Message::PairFingerprint),
+            pair_target(app, Message::Pair),
+            pair_account(app, Message::Pair),
             button(text("Pair").size(14))
                 .padding([8, 18])
                 .style(style::primary)
@@ -197,6 +197,85 @@ fn pairing(app: &App) -> Element<'_, Message> {
         ]
         .spacing(10),
     )
+}
+
+pub fn pair_target(app: &App, submit: Message) -> Element<'_, Message> {
+    row![
+        field(
+            "Pair code",
+            input("123456", &app.code, Message::Code).on_submit(submit.clone())
+        )
+        .width(Length::FillPortion(1)),
+        text("OR")
+            .size(12)
+            .color(style::MUTED)
+            .width(Length::Shrink),
+        field(
+            "Server link",
+            input("sinkd://...", &app.pair_link, Message::PairLink).on_submit(submit),
+        )
+        .width(Length::FillPortion(2)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::End)
+    .into()
+}
+
+pub fn pair_account(app: &App, submit: Message) -> Element<'_, Message> {
+    row![
+        field(
+            "Username",
+            input("Username", &app.pair_user, Message::PairUser)
+        )
+        .width(Length::FillPortion(1)),
+        field("Password", secret_field(app, submit)).width(Length::FillPortion(1)),
+    ]
+    .spacing(12)
+    .into()
+}
+
+pub fn secret_field(app: &App, submit: Message) -> Element<'_, Message> {
+    let shown = app.pair_show;
+    let field = text_input("Password", &app.pair_password)
+        .on_input(Message::PairPassword)
+        .on_submit(submit)
+        .secure(!shown)
+        .padding(Padding {
+            top: 8.0,
+            right: 36.0,
+            bottom: 8.0,
+            left: 10.0,
+        })
+        .size(14)
+        .style(style::input)
+        .width(Length::Fill);
+    let label = if shown {
+        "Hide password"
+    } else {
+        "Show password"
+    };
+    let reveal = tip(
+        button(icon(
+            if shown { Icon::EyeOff } else { Icon::Eye },
+            16.0,
+            style::MUTED,
+        ))
+        .padding(6)
+        .style(style::icon)
+        .on_press(Message::TogglePassword),
+        label,
+        tooltip::Position::Top,
+    );
+    stack![
+        field,
+        container(reveal)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Right)
+            .align_y(Vertical::Center)
+            .padding([0, 4]),
+    ]
+    .into()
 }
 
 fn anchors(app: &App) -> Element<'_, Message> {
@@ -255,7 +334,7 @@ fn anchors(app: &App) -> Element<'_, Message> {
     ));
     section(
         "Anchors",
-        "Folders on this machine that sinkd syncs to the hub. Stop syncing leaves the files on this machine. Ignore takes comma-separated patterns; start one with ! to keep it.",
+        "An anchor is a folder that sinkd keeps the same on your computers. Stop syncing leaves the files on this computer. Ignore takes comma-separated patterns; start one with ! to keep it.",
         list,
     )
 }
@@ -271,25 +350,44 @@ fn conflicts() -> Element<'static, Message> {
     )
 }
 
-fn save_bar(app: &App) -> Element<'_, Message> {
-    let hint = if app.running {
-        "Saving restarts sinkd so the changes apply"
+pub fn save_bar(app: &App) -> Element<'_, Message> {
+    let mut draft = app.draft.clone();
+    let pending = app.new_anchor.trim();
+    if !pending.is_empty() && !draft.anchors.iter().any(|anchor| anchor.path == pending) {
+        draft.anchors.push(crate::config::AnchorDraft {
+            path: pending.to_string(),
+            ignore: String::new(),
+        });
+    }
+    let lines = crate::config::changes(&app.saved, &draft);
+    let hint = if app.syncing {
+        "A copy is in progress. Saving will ask before restarting."
+    } else if app.running {
+        "Save restarts sync so the changes apply"
     } else {
-        "Changes apply the next time sinkd starts"
+        "Sync is stopped. Save writes the changes and leaves it stopped."
+    };
+    let label = if app.running {
+        "Save and restart"
+    } else {
+        "Save"
     };
     let can_save = !app.busy && app.blocked.is_none();
+    let mut list = column![text(hint).size(12).color(style::MUTED)].spacing(2);
+    for line in lines.into_iter().take(4) {
+        list = list.push(text(line).size(13));
+    }
     container(
         row![
             dot(style::WARNING),
-            text("Unsaved changes").size(14).font(style::BOLD),
-            text(hint).size(12).color(style::MUTED),
+            column![text("Unsaved changes").size(14).font(style::BOLD), list].spacing(2),
             Space::new().width(Length::Fill),
-            button(text("Revert").size(14))
+            button(text("Discard").size(14))
                 .padding([7, 16])
                 .style(style::ghost)
                 .on_press(Message::Revert),
             tip(
-                button(text("Save").size(14))
+                button(text(label).size(14))
                     .padding([7, 20])
                     .style(style::primary)
                     .on_press_maybe(can_save.then_some(Message::Save)),

@@ -4,21 +4,22 @@ use iced::theme::Palette;
 use iced::widget::{button, container, rule, text_input};
 use iced::{border, color, font, Background, Border, Color, Font, Shadow, Theme, Vector};
 
-pub const BG: Color = color!(0x17191e);
-pub const PANE: Color = color!(0x14161b);
-pub const SIDEBAR: Color = color!(0x111317);
-pub const CARD: Color = color!(0x1e2128);
-pub const FIELD: Color = color!(0x14161a);
-pub const LINE: Color = color!(0x2a2e37);
-pub const HOVER: Color = color!(0x252932);
-pub const TEXT: Color = color!(0xe6e8ee);
-pub const MUTED: Color = color!(0x8b93a3);
-pub const FAINT: Color = color!(0x5c6370);
-pub const ACCENT: Color = color!(0x6ea8fe);
-pub const FOLDER: Color = color!(0xe8b75a);
-pub const SUCCESS: Color = color!(0x3fb950);
-pub const DANGER: Color = color!(0xf0605d);
-pub const WARNING: Color = color!(0xd29922);
+pub const BG: Color = color!(0x111517);
+pub const PANE: Color = color!(0x0d1113);
+pub const SIDEBAR: Color = color!(0x0d1113);
+pub const CARD: Color = color!(0x181d20);
+pub const FIELD: Color = color!(0x0d1113);
+pub const LINE: Color = color!(0x5f6f73);
+pub const HOVER: Color = color!(0x20272a);
+pub const TEXT: Color = color!(0xe4eeeb);
+pub const MUTED: Color = color!(0x9fb0b2);
+pub const FAINT: Color = color!(0x84959a);
+pub const ACCENT: Color = color!(0x7fe3d6);
+pub const ON_ACCENT: Color = color!(0x052229);
+pub const FOLDER: Color = color!(0x9fb0b2);
+pub const SUCCESS: Color = color!(0x7bd08a);
+pub const DANGER: Color = color!(0xf28b82);
+pub const WARNING: Color = color!(0xf2c38b);
 
 pub const BOLD: Font = Font {
     weight: font::Weight::Semibold,
@@ -190,13 +191,13 @@ pub fn code(
 
 pub fn primary(_: &Theme, status: button::Status) -> button::Style {
     let background = match status {
-        button::Status::Hovered | button::Status::Pressed => color!(0x8bbaff),
+        button::Status::Hovered | button::Status::Pressed => color!(0x9aeadf),
         button::Status::Disabled => alpha(ACCENT, 0.35),
         button::Status::Active => ACCENT,
     };
     button::Style {
         background: Some(background.into()),
-        text_color: color!(0x0b1220),
+        text_color: ON_ACCENT,
         border: border::rounded(RADIUS),
         ..button::Style::default()
     }
@@ -271,7 +272,7 @@ pub fn link(current: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
     let line = match status {
         text_input::Status::Focused { .. } => ACCENT,
-        text_input::Status::Hovered => color!(0x3a3f4b),
+        text_input::Status::Hovered => color!(0x7d8d90),
         _ => LINE,
     };
     text_input::Style {
@@ -285,5 +286,31 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
         placeholder: FAINT,
         value: TEXT,
         selection: alpha(ACCENT, 0.35),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hub_page_uses_the_same_colors() {
+        let css = include_str!("../../sinkd-server/web/app.css");
+        for (name, value) in [
+            ("--bg", "#111517"),
+            ("--pane", "#0d1113"),
+            ("--card", "#181d20"),
+            ("--hover", "#20272a"),
+            ("--text", "#e4eeeb"),
+            ("--muted", "#9fb0b2"),
+            ("--faint", "#84959a"),
+            ("--accent", "#7fe3d6"),
+            ("--on-accent", "#052229"),
+            ("--success", "#7bd08a"),
+            ("--warning", "#f2c38b"),
+            ("--danger", "#f28b82"),
+            ("--line", "#5f6f73"),
+        ] {
+            let needle = format!("{name}: {value}");
+            assert!(css.contains(&needle), "missing {needle}");
+        }
     }
 }

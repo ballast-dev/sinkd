@@ -15,7 +15,7 @@ ui-bins:
 # Arch package (.pkg.tar.zst) into pkg/artifacts/. Both Linux arches.
 arch UI='false':
     #!/bin/bash
-    if [[ "{{UI}}" == true ]]; then
+    if [[ "{{UI}}" != 'false' ]]; then
         bash linux/build.sh arch-ui
     else
         bash linux/build.sh arch

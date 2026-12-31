@@ -11,8 +11,10 @@ mod paths;
 mod session;
 
 pub use accounts::{
-    admit_user, device_secret, fingerprint_sha256, issue_device, load_devices, normalize_user,
-    remove_device, set_password, Device,
+    account_exists, admin_matches, admin_needs_claim, admin_needs_setup, admin_user, admit_user,
+    claim_admin, create_admin, device_secret, fingerprint_sha256, issue_device, load_devices,
+    normalize_user, remember_device_host, remove_device, set_password, store_admin_password,
+    user_matches, Device,
 };
 pub use auth::{
     ensure_client_id, ensure_server_identity, ensure_web_cert, issue_client, load_client_bundle,

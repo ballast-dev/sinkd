@@ -2,13 +2,10 @@
 
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
 use axum::body::Body;
 use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -21,9 +18,15 @@ use futures_util::stream::{self, Stream};
 use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sinkd_core::{ensure_web_cert, load_peers, random_bytes, remove_peer, ServerSettings};
-use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex};
+use sinkd_core::{
+    admin_matches, admin_needs_claim, admin_needs_setup, admin_user, claim_admin, create_admin,
+    ensure_web_cert, load_devices, load_peers, random_bytes, remove_peer, store_admin_password,
+    user_matches, ServerSettings,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
 
 use crate::{clear_device_watches, delete_hub_copy, syncing_hosts, unix_now, Hub, SharedHub};
@@ -34,45 +37,181 @@ struct Web {
     state_dir: PathBuf,
     pair_port: u16,
     secure: bool,
-    sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    sessions: Arc<Mutex<HashMap<String, Session>>>,
+    attempts: Arc<Mutex<HashMap<String, Attempt>>>,
     pair_rx: watch::Receiver<u64>,
     usage: Arc<Mutex<Option<(Instant, Value)>>>,
 }
 
+#[derive(Clone)]
+struct Session {
+    at: Instant,
+    role: Role,
+}
+
+#[derive(Clone)]
+enum Role {
+    Admin,
+    User(String),
+}
+
+struct Attempt {
+    fails: u32,
+    until: Option<Instant>,
+}
+
+const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
+const TLS_RECORD_HANDSHAKE: u8 = 0x16;
+
 struct TlsListen {
-    inner: TcpListener,
+    local: std::net::SocketAddr,
+    incoming: mpsc::Receiver<(
+        tokio_rustls::server::TlsStream<TcpStream>,
+        std::net::SocketAddr,
+    )>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TlsListen {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl TlsListen {
+    fn start(inner: TcpListener, acceptor: tokio_rustls::TlsAcceptor) -> Result<Self, String> {
+        let local = inner.local_addr().map_err(|e| e.to_string())?;
+        let (tx, incoming) = mpsc::channel(32);
+        let task = tokio::spawn(async move {
+            loop {
+                let (tcp, addr) = match inner.accept().await {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        log::warn!("web accept: {error}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = finish_tls(tcp, addr, acceptor, tx).await {
+                        log::warn!("web tls: {error}");
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            local,
+            incoming,
+            task,
+        })
+    }
+}
+
+async fn finish_tls(
+    tcp: TcpStream,
+    addr: std::net::SocketAddr,
     acceptor: tokio_rustls::TlsAcceptor,
+    tx: mpsc::Sender<(
+        tokio_rustls::server::TlsStream<TcpStream>,
+        std::net::SocketAddr,
+    )>,
+) -> Result<(), String> {
+    let mut first = [0u8; 1];
+    let n = timeout(TLS_HANDSHAKE, tcp.peek(&mut first))
+        .await
+        .map_err(|_| "handshake timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(());
+    }
+    if first[0] != TLS_RECORD_HANDSHAKE {
+        return redirect_https(tcp).await;
+    }
+    let tls = timeout(TLS_HANDSHAKE, acceptor.accept(tcp))
+        .await
+        .map_err(|_| "handshake timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    tx.send((tls, addr))
+        .await
+        .map_err(|_| "web listener closed".to_string())?;
+    Ok(())
+}
+
+async fn redirect_https(mut tcp: TcpStream) -> Result<(), String> {
+    let mut buf = vec![0u8; 2048];
+    let mut filled = 0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while filled < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let n = timeout(left, tcp.read(&mut buf[filled..]))
+            .await
+            .map_err(|_| "http redirect timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+        if buf[..filled].windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf[..filled]);
+    let mut lines = text.split("\r\n");
+    let path = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .filter(|path| path.starts_with('/') && !path.bytes().any(|b| b.is_ascii_whitespace()))
+        .unwrap_or("/");
+    let host = lines
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host").then_some(value.trim())
+        })
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() < 256
+                && host.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                })
+        })
+        .map(str::to_string)
+        .or_else(|| tcp.local_addr().ok().map(|addr| addr.to_string()))
+        .unwrap_or_else(|| "127.0.0.1:7450".into());
+    let response = format!(
+        "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://{host}{path}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    tcp.write_all(response.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = tcp.shutdown().await;
+    Ok(())
 }
 
 impl axum::serve::Listener for TlsListen {
-    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Io = tokio_rustls::server::TlsStream<TcpStream>;
     type Addr = std::net::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            let (tcp, addr) = match self.inner.accept().await {
-                Ok(pair) => pair,
-                Err(error) => {
-                    log::warn!("web accept: {error}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            match self.acceptor.accept(tcp).await {
-                Ok(tls) => return (tls, addr),
-                Err(error) => log::warn!("web tls: {error}"),
+            if let Some(pair) = self.incoming.recv().await {
+                return pair;
             }
+            std::future::pending::<()>().await;
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        Ok(self.local)
     }
 }
 
 pub fn install_admin(state: &Path) -> Result<(), String> {
-    let path = admin_path(state);
-    if path.exists() {
+    if !admin_needs_setup(state) {
         return Ok(());
     }
     let Ok(password) = std::env::var("SINKD_ADMIN_PASSWORD") else {
@@ -81,7 +220,7 @@ pub fn install_admin(state: &Path) -> Result<(), String> {
     if password.is_empty() {
         return Ok(());
     }
-    store_password(&path, &password)
+    store_admin_password(state, &password)
 }
 
 pub async fn serve(
@@ -98,6 +237,7 @@ pub async fn serve(
         pair_port: settings.pair_port,
         secure,
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        attempts: Arc::new(Mutex::new(HashMap::new())),
         pair_rx,
         usage: Arc::new(Mutex::new(None)),
     };
@@ -108,16 +248,10 @@ pub async fn serve(
     if secure {
         let (cert, key) = ensure_web_cert(&settings.state_dir)?;
         let acceptor = tls_acceptor(&cert, &key)?;
-        axum::serve(
-            TlsListen {
-                inner: listener,
-                acceptor,
-            },
-            app,
-        )
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| e.to_string())
+        axum::serve(TlsListen::start(listener, acceptor)?, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(|e| e.to_string())
     } else {
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
@@ -131,8 +265,10 @@ fn router(web: Web) -> Router {
         .route("/healthz", get(health))
         .route("/api/session", get(session_info))
         .route("/api/setup", post(setup))
+        .route("/api/claim", post(claim))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
+        .route("/api/home", get(home))
         .route("/api/dashboard", get(dashboard))
         .route("/api/pair", post(arm_pair))
         .route("/api/pair/events", get(pair_events))
@@ -162,78 +298,76 @@ fn tls_acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor, St
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
-fn admin_path(state: &Path) -> PathBuf {
-    state.join("admin")
-}
-
-fn hash_password(password: &str) -> Result<String, String> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|e| e.to_string())
-}
-
-fn store_password(path: &Path, password: &str) -> Result<(), String> {
-    if password.len() < 8 {
-        return Err("password must be at least 8 characters".into());
-    }
-    let hash = hash_password(password)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(hash.as_bytes())
-        })
-        .map_err(|e| e.to_string())
-}
-
-fn password_matches(state: &Path, password: &str) -> bool {
-    let Ok(stored) = std::fs::read_to_string(admin_path(state)) else {
-        return false;
-    };
-    let Ok(parsed) = PasswordHash::new(stored.trim()) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
-}
-
-fn needs_setup(state: &Path) -> bool {
-    !admin_path(state).exists()
-}
-
-async fn session_ok(web: &Web, headers: &HeaderMap) -> bool {
-    let Some(token) = cookie(headers, "sinkd") else {
-        return false;
-    };
+async fn session_role(web: &Web, headers: &HeaderMap) -> Option<Role> {
+    let token = cookie(headers, "sinkd")?;
     let mut sessions = web.sessions.lock().await;
-    match sessions.get(token).copied() {
-        Some(at) if at.elapsed() < Duration::from_hours(168) => true,
+    match sessions.get(token) {
+        Some(session) if session.at.elapsed() < Duration::from_hours(168) => {
+            Some(session.role.clone())
+        }
         Some(_) => {
             sessions.remove(token);
+            None
+        }
+        None => None,
+    }
+}
+
+async fn new_session(web: &Web, role: Role) -> String {
+    let bytes = random_bytes::<32>().unwrap_or([0; 32]);
+    let token = hex(&bytes);
+    web.sessions.lock().await.insert(
+        token.clone(),
+        Session {
+            at: Instant::now(),
+            role,
+        },
+    );
+    token
+}
+
+async fn require_admin(web: &Web, headers: &HeaderMap) -> Result<(), ApiError> {
+    match session_role(web, headers).await {
+        Some(Role::Admin) => Ok(()),
+        Some(Role::User(_)) => Err(ApiError::new(StatusCode::FORBIDDEN, "administrator only")),
+        None => Err(ApiError::new(StatusCode::UNAUTHORIZED, "sign in")),
+    }
+}
+
+fn attempt_key(user: &str) -> String {
+    user.trim().to_ascii_lowercase()
+}
+
+async fn blocked(web: &Web, user: &str) -> bool {
+    let mut attempts = web.attempts.lock().await;
+    let Some(attempt) = attempts.get_mut(&attempt_key(user)) else {
+        return false;
+    };
+    match attempt.until {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            attempts.remove(&attempt_key(user));
             false
         }
         None => false,
     }
 }
 
-async fn new_session(web: &Web) -> String {
-    let bytes = random_bytes::<32>().unwrap_or([0; 32]);
-    let token = hex(&bytes);
-    web.sessions
-        .lock()
-        .await
-        .insert(token.clone(), Instant::now());
-    token
+async fn note_failure(web: &Web, user: &str) {
+    let mut attempts = web.attempts.lock().await;
+    let attempt = attempts.entry(attempt_key(user)).or_insert(Attempt {
+        fails: 0,
+        until: None,
+    });
+    attempt.fails = attempt.fails.saturating_add(1);
+    if attempt.fails >= 5 {
+        attempt.until = Some(Instant::now() + Duration::from_secs(60));
+        attempt.fails = 0;
+    }
+}
+
+async fn clear_failures(web: &Web, user: &str) {
+    web.attempts.lock().await.remove(&attempt_key(user));
 }
 
 fn session_cookie(token: &str, secure: bool) -> String {
@@ -277,7 +411,7 @@ fn public_host(headers: &HeaderMap) -> String {
 
 async fn require_auth(State(web): State<Web>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    if is_public(path) || session_ok(&web, request.headers()).await {
+    if is_public(path) || session_role(&web, request.headers()).await.is_some() {
         return next.run(request).await;
     }
     StatusCode::UNAUTHORIZED.into_response()
@@ -289,6 +423,7 @@ fn is_public(path: &str) -> bool {
         "/healthz"
             | "/api/session"
             | "/api/setup"
+            | "/api/claim"
             | "/api/login"
             | "/"
             | "/app.js"
@@ -303,14 +438,26 @@ async fn health() -> &'static str {
 }
 
 async fn session_info(State(web): State<Web>, headers: HeaderMap) -> Json<Value> {
+    let role = session_role(&web, &headers).await;
+    let (user, kind) = match &role {
+        Some(Role::Admin) => (admin_user(&web.state_dir), "admin"),
+        Some(Role::User(name)) => (Some(name.clone()), "user"),
+        None => (None, ""),
+    };
     Json(json!({
-        "setup": needs_setup(&web.state_dir),
-        "authed": session_ok(&web, &headers).await,
+        "setup": admin_needs_setup(&web.state_dir),
+        "claim": admin_needs_claim(&web.state_dir),
+        "authed": role.is_some(),
+        "role": kind,
+        "user": user,
+        "admin_user": admin_user(&web.state_dir),
     }))
 }
 
 #[derive(Deserialize)]
 struct PasswordBody {
+    #[serde(default)]
+    user: String,
     password: String,
 }
 
@@ -318,31 +465,105 @@ async fn setup(
     State(web): State<Web>,
     Json(body): Json<PasswordBody>,
 ) -> Result<Response, ApiError> {
-    if !needs_setup(&web.state_dir) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "password already set"));
+    if !admin_needs_setup(&web.state_dir) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "administrator already set",
+        ));
     }
-    store_password(&admin_path(&web.state_dir), &body.password)?;
-    Ok(signed_in(&web).await)
+    let user = create_admin(&web.state_dir, &body.user, &body.password)?;
+    Ok(signed_in(&web, Role::Admin, &user).await)
+}
+
+async fn claim(
+    State(web): State<Web>,
+    Json(body): Json<PasswordBody>,
+) -> Result<Response, ApiError> {
+    if admin_needs_setup(&web.state_dir) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "set up the administrator account first",
+        ));
+    }
+    if blocked(&web, "admin").await {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many tries. Wait a minute and try again.",
+        ));
+    }
+    match claim_admin(&web.state_dir, &body.password, &body.user) {
+        Ok(user) => {
+            clear_failures(&web, "admin").await;
+            Ok(signed_in(&web, Role::Admin, &user).await)
+        }
+        Err(message) if message == "wrong password" => {
+            note_failure(&web, "admin").await;
+            Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong password"))
+        }
+        Err(message) => Err(ApiError::bad(message)),
+    }
 }
 
 async fn login(
     State(web): State<Web>,
     Json(body): Json<PasswordBody>,
 ) -> Result<Response, ApiError> {
-    if needs_setup(&web.state_dir) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "set a password first"));
+    if admin_needs_setup(&web.state_dir) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "set up the administrator account first",
+        ));
     }
-    if !password_matches(&web.state_dir, &body.password) {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong password"));
+    let typed = body.user.trim();
+    let admin_name = admin_user(&web.state_dir);
+    let as_admin = typed.is_empty()
+        || admin_name
+            .as_deref()
+            .is_some_and(|name| typed.eq_ignore_ascii_case(name));
+    let key = if as_admin {
+        admin_name.clone().unwrap_or_else(|| "admin".into())
+    } else {
+        typed.to_ascii_lowercase()
+    };
+    if blocked(&web, &key).await {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many tries. Wait a minute and try again.",
+        ));
     }
-    Ok(signed_in(&web).await)
+    if as_admin {
+        if !admin_matches(&web.state_dir, &body.password) {
+            note_failure(&web, &key).await;
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "wrong username or password",
+            ));
+        }
+        clear_failures(&web, &key).await;
+        let name = admin_name.unwrap_or_default();
+        return Ok(signed_in(&web, Role::Admin, &name).await);
+    }
+    if !user_matches(&web.state_dir, typed, &body.password) {
+        note_failure(&web, &key).await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "wrong username or password",
+        ));
+    }
+    clear_failures(&web, &key).await;
+    let name = typed.to_ascii_lowercase();
+    Ok(signed_in(&web, Role::User(name.clone()), &name).await)
 }
 
-async fn signed_in(web: &Web) -> Response {
-    let token = new_session(web).await;
+async fn signed_in(web: &Web, role: Role, user: &str) -> Response {
+    let token = new_session(web, role.clone()).await;
+    let kind = match role {
+        Role::Admin => "admin",
+        Role::User(_) => "user",
+    };
     (
         [(header::SET_COOKIE, session_cookie(&token, web.secure))],
-        Json(json!({ "ok": true })),
+        Json(json!({ "ok": true, "role": kind, "user": user })),
     )
         .into_response()
 }
@@ -361,7 +582,8 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
-async fn dashboard(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
+async fn dashboard(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_admin(&web, &headers).await?;
     let cached = web.usage.lock().await.as_ref().cloned();
     let usage = if let Some((at, value)) = cached {
         if at.elapsed() < Duration::from_secs(30) {
@@ -391,6 +613,60 @@ async fn dashboard(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
         "anchors": anchors,
         "devices": devices,
         "events": events,
+        "users": user_usage(&anchors),
+    })))
+}
+
+fn user_usage(anchors: &Value) -> Value {
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    if let Some(rows) = anchors.as_array() {
+        for row in rows {
+            let user = row["user"].as_str().unwrap_or("").to_string();
+            let bytes = row["bytes"].as_u64().unwrap_or(0);
+            *totals.entry(user).or_insert(0) += bytes;
+        }
+    }
+    let mut rows: Vec<_> = totals
+        .into_iter()
+        .map(|(user, bytes)| json!({ "user": user, "bytes": bytes }))
+        .collect();
+    rows.sort_by(|a, b| a["user"].as_str().cmp(&b["user"].as_str()));
+    json!(rows)
+}
+
+async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let Some(Role::User(user)) = session_role(&web, &headers).await else {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "sign in as a user"));
+    };
+    let cached = web.usage.lock().await.as_ref().cloned();
+    let usage = if let Some((at, value)) = cached {
+        if at.elapsed() < Duration::from_secs(30) {
+            value
+        } else {
+            fresh_usage(&web).await?
+        }
+    } else {
+        fresh_usage(&web).await?
+    };
+    let disk = {
+        let hub = web.hub.lock().await;
+        disk_space(&hub.sync_root).unwrap_or((0, 0))
+    };
+    let mut anchors = Vec::new();
+    let mut bytes = 0_u64;
+    if let Some(rows) = usage["anchors"].as_array() {
+        for row in rows {
+            if row["user"].as_str() == Some(user.as_str()) {
+                bytes = bytes.saturating_add(row["bytes"].as_u64().unwrap_or(0));
+                anchors.push(row.clone());
+            }
+        }
+    }
+    Ok(Json(json!({
+        "user": user,
+        "disk": { "total": disk.0, "free": disk.1 },
+        "bytes": bytes,
+        "anchors": anchors,
     })))
 }
 
@@ -470,28 +746,47 @@ fn walk_usage(dir: &Path) -> (u64, u64, u64) {
 
 fn devices_of(hub: &Hub) -> Vec<Value> {
     let now = unix_now();
+    let devices = load_devices(&hub.state_dir).unwrap_or_default();
     let mut ids: Vec<_> = hub.peers.keys().cloned().collect();
     ids.sort();
     ids.into_iter()
         .map(|id| {
-            let online = hub
-                .seen
+            let seen = hub.seen.get(&id).copied();
+            let online = seen.is_some_and(|at| now.saturating_sub(at) < 90);
+            let host = devices
                 .get(&id)
-                .is_some_and(|at| now.saturating_sub(*at) < 90);
-            json!({ "id": id, "online": online })
+                .map(|device| device.host.clone())
+                .filter(|host| !host.is_empty())
+                .or_else(|| hub.watches.get(&id).map(|watch| watch.host.clone()))
+                .unwrap_or_default();
+            let user = hub.users.get(&id).cloned().unwrap_or_default();
+            json!({
+                "id": id,
+                "online": online,
+                "host": host,
+                "user": user,
+                "last_seen": seen,
+            })
         })
         .collect()
 }
 
 fn events_of(hub: &Hub) -> Vec<Value> {
+    let devices = load_devices(&hub.state_dir).unwrap_or_default();
     hub.events
         .iter()
         .rev()
         .map(|event| {
+            let host = devices
+                .get(&event.writer)
+                .map(|device| device.host.clone())
+                .filter(|host| !host.is_empty())
+                .unwrap_or_else(|| event.writer.clone());
             json!({
                 "anchor_key": event.anchor_key,
                 "head": event.head,
                 "writer": event.writer,
+                "host": host,
                 "at": event.at,
             })
         })
@@ -519,6 +814,7 @@ fn disk_space(path: &Path) -> Result<(u64, u64), String> {
 }
 
 async fn arm_pair(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_admin(&web, &headers).await?;
     let raw = random_bytes::<4>().map_err(ApiError::bad)?;
     let code = format!("{:06}", u32::from_be_bytes(raw) % 1_000_000);
     web.hub.lock().await.pending = Some((code.clone(), Instant::now()));
@@ -533,13 +829,15 @@ async fn arm_pair(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Val
     };
     let fingerprint =
         std::fs::read_to_string(web.state_dir.join("fingerprint")).unwrap_or_default();
+    let fingerprint = fingerprint.trim().to_string();
     let uri = format!(
-        "sinkd://{host}:{}?code={code}&fp={}",
-        web.pair_port,
-        fingerprint.trim()
+        "sinkd://{host}:{}?code={code}&fp={fingerprint}",
+        web.pair_port
     );
     let svg = qr_svg(&uri)?;
-    Ok(Json(json!({ "code": code, "uri": uri, "svg": svg })))
+    Ok(Json(
+        json!({ "code": code, "uri": uri, "svg": svg, "fingerprint": fingerprint }),
+    ))
 }
 
 fn qr_svg(uri: &str) -> Result<String, ApiError> {
@@ -552,7 +850,9 @@ fn qr_svg(uri: &str) -> Result<String, ApiError> {
 
 async fn pair_events(
     State(web): State<Web>,
-) -> Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>> {
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
+    require_admin(&web, &headers).await?;
     let mut rx = web.pair_rx.clone();
     // A fresh receiver treats the current value as unseen, so `changed`
     // would return immediately and the page would say the code expired.
@@ -567,7 +867,7 @@ async fn pair_events(
         };
         Some((Ok(event), None))
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize)]
@@ -577,8 +877,10 @@ struct IdQuery {
 
 async fn revoke(
     State(web): State<Web>,
+    headers: HeaderMap,
     Query(query): Query<IdQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    require_admin(&web, &headers).await?;
     remove_peer(&web.state_dir, &query.id).map_err(ApiError::bad)?;
     let mut hub = web.hub.lock().await;
     hub.peers = load_peers(&web.state_dir).map_err(ApiError::bad)?;
@@ -595,8 +897,10 @@ struct KeyQuery {
 
 async fn forget(
     State(web): State<Web>,
+    headers: HeaderMap,
     Query(query): Query<KeyQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    require_admin(&web, &headers).await?;
     let mut hub = web.hub.lock().await;
     delete_hub_copy(&mut hub, &query.key).map_err(|message| {
         if message == "missing anchor" {
@@ -619,10 +923,12 @@ struct PathQuery {
 
 async fn files(
     State(web): State<Web>,
+    headers: HeaderMap,
     Query(query): Query<PathQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let path = scoped_path(&web, &headers, &query.path).await?;
     let root = web.hub.lock().await.sync_root.clone();
-    let dir = resolve_inside(&root, &query.path)?;
+    let dir = resolve_inside(&root, &path)?;
     let mut entries = Vec::new();
     let read = std::fs::read_dir(&dir).map_err(|e| ApiError::bad(e.to_string()))?;
     for item in read.flatten() {
@@ -646,15 +952,17 @@ async fn files(
         let dir = b["dir"].as_bool().cmp(&a["dir"].as_bool());
         dir.then(a["name"].as_str().cmp(&b["name"].as_str()))
     });
-    Ok(Json(json!({ "path": query.path, "entries": entries })))
+    Ok(Json(json!({ "path": path, "entries": entries })))
 }
 
 async fn raw_file(
     State(web): State<Web>,
+    headers: HeaderMap,
     Query(query): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
+    let scoped = scoped_path(&web, &headers, &query.path).await?;
     let root = web.hub.lock().await.sync_root.clone();
-    let path = resolve_inside(&root, &query.path)?;
+    let path = resolve_inside(&root, &scoped)?;
     let meta = std::fs::metadata(&path).map_err(|e| ApiError::bad(e.to_string()))?;
     if !meta.is_file() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "not a file"));
@@ -712,6 +1020,21 @@ fn image_type(name: &str) -> Option<&'static str> {
         "ico" => "image/x-icon",
         _ => return None,
     })
+}
+
+async fn scoped_path(web: &Web, headers: &HeaderMap, path: &str) -> Result<String, ApiError> {
+    match session_role(web, headers).await {
+        Some(Role::Admin) => Ok(path.to_string()),
+        Some(Role::User(user)) => {
+            let prefix = format!("{user}/");
+            if path == user || path.starts_with(&prefix) {
+                Ok(path.to_string())
+            } else {
+                Err(ApiError::new(StatusCode::FORBIDDEN, "not your files"))
+            }
+        }
+        None => Err(ApiError::new(StatusCode::UNAUTHORIZED, "sign in")),
+    }
 }
 
 fn resolve_inside(root: &Path, rel: &str) -> Result<PathBuf, ApiError> {
@@ -802,7 +1125,18 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::image_type;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::routing::get;
+    use axum::Router;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{image_type, tls_acceptor, TlsListen};
 
     #[test]
     fn inline_preview_accepts_browser_images_only() {
@@ -811,5 +1145,110 @@ mod tests {
         assert_eq!(image_type("note.html"), None);
         assert_eq!(image_type("draw.svg"), None);
         assert_eq!(image_type("readme.txt"), None);
+    }
+
+    #[derive(Debug)]
+    struct TrustAny;
+
+    impl ServerCertVerifier for TrustAny {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_page_survives_a_stalled_client_and_redirects_http() {
+        let dir = std::env::temp_dir().join(format!(
+            "sinkd-web-tls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        sinkd_core::ensure_server_identity(&dir).unwrap();
+        let (cert, key) = sinkd_core::ensure_web_cert(&dir).unwrap();
+        let acceptor = tls_acceptor(&cert, &key).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listen = TlsListen::start(listener, acceptor).unwrap();
+        tokio::spawn(async move {
+            axum::serve(listen, Router::new().route("/", get(|| async { "hub" })))
+                .await
+                .unwrap();
+        });
+
+        let _stall = TcpStream::connect(addr).await.unwrap();
+
+        let mut http = TcpStream::connect(addr).await.unwrap();
+        http.write_all(b"GET /setup HTTP/1.1\r\nHost: localhost:7450\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = vec![0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), http.read(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = String::from_utf8_lossy(&reply[..n]);
+        assert!(reply.starts_with("HTTP/1.1 308"), "{reply}");
+        assert!(
+            reply.contains("Location: https://localhost:7450/setup"),
+            "{reply}"
+        );
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TrustAny))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut body))
+            .await
+            .unwrap()
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("hub"), "{body}");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

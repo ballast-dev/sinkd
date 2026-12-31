@@ -121,14 +121,12 @@ pub fn pair_local(user: Option<String>, password: Option<String>) -> Result<(), 
         std::thread::sleep(Duration::from_millis(150));
     }
     let code = code.ok_or("hub did not publish a pair code")?;
-    pair_host(
-        "127.0.0.1",
-        Some(code),
-        None,
-        user,
-        password,
-        local_fingerprint(),
-    )
+    let _ = code;
+    pair_host("127.0.0.1", None, None, user, password, local_fingerprint())
+}
+
+pub fn open_hub_page() -> Result<(), String> {
+    open_path("https://127.0.0.1:7450")
 }
 
 pub fn pair_host(
@@ -140,11 +138,28 @@ pub fn pair_host(
     fingerprint: Option<String>,
 ) -> Result<(), String> {
     let port = pair_port.unwrap_or(7449);
-    let fingerprint = fingerprint
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| sinkd_client::pair_link_fingerprint(host))
-        .or_else(local_fingerprint);
+    let link_fingerprint = sinkd_client::pair_link_fingerprint(host);
     let (host, port, code) = parse_pair_target(host, port, code)?;
+    let local = host == "127.0.0.1" && code.is_none();
+    let fingerprint = match fingerprint.filter(|text| !text.trim().is_empty()) {
+        Some(fingerprint) => Some(fingerprint),
+        None => {
+            if let Some(fingerprint) = link_fingerprint {
+                Some(fingerprint)
+            } else if host == "127.0.0.1" || host == "localhost" {
+                match local_fingerprint() {
+                    Some(fingerprint) => Some(fingerprint),
+                    None => Some(runtime::block_on(sinkd_client::hub_fingerprint(
+                        &host, port,
+                    ))?),
+                }
+            } else {
+                Some(runtime::block_on(sinkd_client::hub_fingerprint(
+                    &host, port,
+                ))?)
+            }
+        }
+    };
     runtime::block_on(sinkd_client::pair_with(
         &state_dir("sinkd"),
         &host,
@@ -154,6 +169,9 @@ pub fn pair_host(
             user,
             password,
             fingerprint,
+            switch_user: true,
+            code_file: local.then(|| state_dir("sinkd-srv").join("pair_code")),
+            reserved: None,
         },
     ))?;
     Ok(())

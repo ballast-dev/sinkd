@@ -11,7 +11,7 @@ curl -sf -c /tmp/sinkd-admin.cookie -H 'content-type: application/json' \
     -d '{"password":"password1"}' http://127.0.0.1:17450/api/login >/dev/null
 curl -sf -b /tmp/sinkd-admin.cookie -X POST http://127.0.0.1:17450/api/pair | grep '"code":' >/dev/null
 key=$(curl -sf -b /tmp/sinkd-admin.cookie http://127.0.0.1:17450/api/dashboard \
-    | python3 -c 'import json,sys; a=next(a for a in json.load(sys.stdin)["anchors"] if a["path"].endswith("/sync")); assert a["syncing"]; print(a["key"])')
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); a=next(a for a in d["anchors"] if a["path"].endswith("/sync")); assert a["syncing"]; assert any(dev.get("host") for dev in d["devices"]); print(a["key"])')
 [[ -n "$key" ]]
 compose exec -T alice sh -c 'mkdir -p /home/tony/sync/pics && echo pic > /home/tony/sync/pics/note.txt'
 wait_has server note.txt /data pic

@@ -153,7 +153,7 @@ fn same(left: &str, right: &str) -> bool {
     expand(left) == expand(right)
 }
 
-fn refuse_overlap(anchors: &[AnchorDraft], typed: &str) -> Result<(), String> {
+pub fn refuse_overlap(anchors: &[AnchorDraft], typed: &str) -> Result<(), String> {
     let want = expand(typed);
     for anchor in anchors {
         let have = expand(&anchor.path);

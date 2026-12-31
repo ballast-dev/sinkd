@@ -7,7 +7,7 @@ use sinkd_client::{
     load_client, pause_running, reload_running, resume_running, run, status_running, stop_running,
     ClientOverrides,
 };
-use sinkd_core::{expand, runtime_dir, state_dir};
+use sinkd_core::{expand, runtime_dir, state_dir, user_name};
 use sinkd_reflect::{sync_ssh, Opts};
 
 #[derive(Parser)]
@@ -105,6 +105,11 @@ fn main() -> ExitCode {
             match sinkd_client::parse_pair_target(&host, 7449, code) {
                 Ok((host, uri_port, code)) => {
                     let port = pair_port.unwrap_or(uri_port);
+                    let tried = user
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map_or_else(user_name, str::to_string);
                     rt.block_on(sinkd_client::pair_with(
                         &state,
                         &host,
@@ -114,8 +119,20 @@ fn main() -> ExitCode {
                             user,
                             password: None,
                             fingerprint,
+                            switch_user: false,
+                            code_file: None,
+                            reserved: None,
                         },
                     ))
+                    .map_err(|error| {
+                        if error == "name is taken" {
+                            format!(
+                                "{tried} is already on the hub. Pass --user with a different name."
+                            )
+                        } else {
+                            error
+                        }
+                    })
                 }
                 Err(error) => Err(error),
             }

@@ -124,6 +124,73 @@ fn to_core(draft: &Draft) -> Result<ClientDraft, String> {
     })
 }
 
+/// Lines describing what Save will change.
+pub fn changes(saved: &Draft, draft: &Draft) -> Vec<String> {
+    let mut lines = Vec::new();
+    if saved.server != draft.server {
+        lines.push(format!("Hub address: {}", draft.server));
+    }
+    if saved.zenoh_port != draft.zenoh_port {
+        lines.push("Sync port".into());
+    }
+    if saved.pair_port != draft.pair_port {
+        lines.push("Pair port".into());
+    }
+    for anchor in &draft.anchors {
+        match saved.anchors.iter().find(|old| old.path == anchor.path) {
+            None => lines.push(format!("Add {}", anchor.path)),
+            Some(old) if old.ignore != anchor.ignore => {
+                lines.push(format!("Change ignore patterns for {}", anchor.path));
+            }
+            Some(_) => {}
+        }
+    }
+    for anchor in &saved.anchors {
+        if !draft.anchors.iter().any(|new| new.path == anchor.path) {
+            lines.push(format!("Stop syncing {}", anchor.path));
+        }
+    }
+    lines
+}
+
+/// Keep the user's edits on top of a config file that changed outside this window.
+pub fn rebase(disk: &Draft, saved: &Draft, draft: &Draft) -> Draft {
+    let mut next = disk.clone();
+    if draft.server != saved.server {
+        next.server = draft.server.clone();
+    }
+    if draft.zenoh_port != saved.zenoh_port {
+        next.zenoh_port = draft.zenoh_port.clone();
+    }
+    if draft.pair_port != saved.pair_port {
+        next.pair_port = draft.pair_port.clone();
+    }
+    for anchor in &saved.anchors {
+        if !draft.anchors.iter().any(|item| item.path == anchor.path) {
+            next.anchors.retain(|item| item.path != anchor.path);
+        }
+    }
+    for anchor in &draft.anchors {
+        if let Some(slot) = next
+            .anchors
+            .iter_mut()
+            .find(|item| item.path == anchor.path)
+        {
+            if saved
+                .anchors
+                .iter()
+                .find(|item| item.path == anchor.path)
+                .is_none_or(|old| old.ignore != anchor.ignore)
+            {
+                slot.ignore = anchor.ignore.clone();
+            }
+        } else if !saved.anchors.iter().any(|item| item.path == anchor.path) {
+            next.anchors.push(anchor.clone());
+        }
+    }
+    next
+}
+
 fn split_ignore(text: &str) -> Vec<String> {
     text.split(',')
         .map(str::trim)
@@ -165,6 +232,62 @@ mod tests {
             parse_client_draft("[[anchors]]\npath = \"/notes\"\nexcludes = [\"old/\"]\n").unwrap(),
         );
         assert_eq!(table.anchors[0].ignore, "old/");
+    }
+
+    #[test]
+    fn change_list_names_added_and_stopped_anchors() {
+        let saved = Draft {
+            anchors: vec![AnchorDraft {
+                path: "~/Music".into(),
+                ignore: String::new(),
+            }],
+            ..Draft::default()
+        };
+        let draft = Draft {
+            anchors: vec![AnchorDraft {
+                path: "~/Photos".into(),
+                ignore: String::new(),
+            }],
+            ..Draft::default()
+        };
+        assert_eq!(
+            changes(&saved, &draft),
+            ["Add ~/Photos", "Stop syncing ~/Music"]
+        );
+    }
+
+    #[test]
+    fn outside_anchor_survives_a_local_edit() {
+        let saved = Draft {
+            server: "hub".into(),
+            anchors: vec![AnchorDraft {
+                path: "~/Documents".into(),
+                ignore: String::new(),
+            }],
+            ..Draft::default()
+        };
+        let disk = Draft {
+            server: "hub".into(),
+            anchors: vec![
+                AnchorDraft {
+                    path: "~/Documents".into(),
+                    ignore: String::new(),
+                },
+                AnchorDraft {
+                    path: "~/Added".into(),
+                    ignore: String::new(),
+                },
+            ],
+            ..Draft::default()
+        };
+        let draft = Draft {
+            server: "other".into(),
+            anchors: saved.anchors.clone(),
+            ..Draft::default()
+        };
+        let merged = rebase(&disk, &saved, &draft);
+        assert_eq!(merged.server, "other");
+        assert!(merged.anchors.iter().any(|anchor| anchor.path == "~/Added"));
     }
 
     #[test]
