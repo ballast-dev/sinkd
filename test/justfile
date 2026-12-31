@@ -10,6 +10,13 @@ bins TARGET=host:
 ui TARGET=host:
     cargo test --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd-ui --target {{TARGET}}
 
-# Alpine containers. Pass case names to run a subset: just scenario docker sync cli
+# Alpine compose suite. Optional leading docker; then case names.
 scenario *cases:
-    @echo "scenario {{cases}}"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cases=({{cases}})
+    if [[ ${#cases[@]} -gt 0 && ${cases[0]} == docker ]]; then
+        cases=("${cases[@]:1}")
+    fi
+    cd "{{source_directory()}}"
+    bash run.sh ${cases[@]+"${cases[@]}"}
