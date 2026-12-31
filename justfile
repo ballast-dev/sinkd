@@ -22,7 +22,7 @@ build-ui TARGET=host:
 
 clean:
     cargo clean --workspace
-    rm -rf test/docker/bin
+    rm -rf test/bin
     rm -rf _site
     rm -rf target
     rm -rf dist/

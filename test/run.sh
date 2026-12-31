@@ -1,11 +1,12 @@
 #!/bin/bash
-# Sync checks against the Alpine containers. Build the image first (just docker build).
 #   bash run.sh           # every case
 #   bash run.sh sync cli  # named cases
 set -euo pipefail
 cd "$(dirname "$0")"
 # shellcheck source=lib.sh
 source ./lib.sh
+
+bash ./prep-bins.sh
 
 cleanup() {
     status=$?
