@@ -19,8 +19,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
-sinkd = { path = "../sinkd-client" }
-sinkd-core = { path = "../sinkd-core" }
+sinkd = { path = "../client" }
+sinkd-core = { path = "../core" }
 syntect = "5"
 tokio.workspace = true
 toml.workspace = true

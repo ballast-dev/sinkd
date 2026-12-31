@@ -1,0 +1,13 @@
+host := `rustc --print host-tuple`
+
+bins TARGET=host:
+    cargo test --manifest-path {{source_directory()}}/../Cargo.toml --workspace --exclude sinkd-ui --target {{TARGET}}
+
+ui TARGET=host:
+    cargo test --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd-ui --target {{TARGET}}
+
+# Alpine containers. Pass case names to run a subset: just scenario docker sync cli
+docker *cases:
+    docker build -t sinkd-test docker/
+    bash docker/run.sh {{cases}}
+

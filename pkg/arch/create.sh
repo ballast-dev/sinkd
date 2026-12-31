@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build an Arch package (sinkd-*.pkg.tar.zst) into pkg/artifacts/.
+# Build an Arch package (sinkd-*.pkg.tar.zst) into dist/.
 # The binary is static musl with libreflect.a linked in.
 set -euo pipefail
 
@@ -25,7 +25,7 @@ case "$(uname -m)" in
   *) echo "unsupported machine $(uname -m)" >&2; exit 1 ;;
 esac
 
-OUT="${ROOT}/pkg/artifacts"
+OUT="${ROOT}/dist"
 mkdir -p "${OUT}"
 
 WORKDIR=$(mktemp -d)
@@ -72,10 +72,10 @@ package() {
   _bin_srv="\${CARGO_TARGET_DIR:-$ROOT/target}/${MUSL_TARGET}/release/sinkd-srv"
   install -Dm755 "\${_bin}" "\${pkgdir}/usr/bin/sinkd"
   install -Dm755 "\${_bin_srv}" "\${pkgdir}/usr/bin/sinkd-srv"
-  install -Dm644 "$ROOT/sinkd-cfg/server.toml" "\${pkgdir}/etc/sinkd/server.toml"
-  install -Dm644 "$ROOT/sinkd-cfg/client.toml" "\${pkgdir}/usr/share/sinkd/client.toml"
+  install -Dm644 "$ROOT/src/config/server.toml" "\${pkgdir}/etc/sinkd/server.toml"
+  install -Dm644 "$ROOT/src/config/client.toml" "\${pkgdir}/usr/share/sinkd/client.toml"
   install -Dm755 "$ROOT/pkg/install-client-config" "\${pkgdir}/usr/share/sinkd/install-client-config"
-  install -Dm644 "$ROOT/sinkd-cfg/client.toml" "\${pkgdir}/etc/skel/.config/sinkd/client.toml"
+  install -Dm644 "$ROOT/src/config/client.toml" "\${pkgdir}/etc/skel/.config/sinkd/client.toml"
   install -Dm644 "$ROOT/pkg/systemd/sinkd-srv.service" "\${pkgdir}/usr/lib/systemd/system/sinkd-srv.service"
   install -Dm644 "$ROOT/pkg/systemd/sinkd@.service" "\${pkgdir}/usr/lib/systemd/system/sinkd@.service"
   install -Dm644 "$ROOT/pkg/systemd/user/sinkd.service" "\${pkgdir}/usr/lib/systemd/user/sinkd.service"

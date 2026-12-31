@@ -1,12 +1,10 @@
 mod pkg
-mod docker 'scenario/docker'
-mod scenario
+mod tests './test'
+
+host := `rustc --print host-tuple`
 
 _:
     @just --list --unsorted
-
-
-host := `rustc --print host-tuple`
 
 # run clippy
 lint TARGET=host:
@@ -21,18 +19,24 @@ build TARGET=host:
 build-ui TARGET=host:
     cargo build --workspace --release --locked --target {{TARGET}} -p sinkd-ui
 
-clean:
-    cargo clean --workspace
-    rm -rf scenario/docker/bin
-    rm -rf _site
-    rm -rf target
-    rm -rf dist pkg/artifacts
-
+# workspace tests (excludes sinkd-ui)
 test TARGET=host:
-    cargo test --workspace --exclude sinkd-ui --target {{TARGET}}
+    just tests bins {{TARGET}}
 
 test-ui TARGET=host:
-    cargo test --workspace --target {{TARGET}} -p sinkd-ui
+    just tests ui {{TARGET}}
+
+# Alpine compose suite (see test/justfile)
+scenario *cases:
+    just tests docker {{cases}}
+
+clean:
+    cargo clean --workspace
+    rm -rf test/docker/bin
+    rm -rf _site
+    rm -rf target
+    rm -rf dist/
+
 
 run-client:
     cargo run -p sinkd --target {{host}} -- --server localhost --anchor .
@@ -40,21 +44,16 @@ run-client:
 run-server:
     cargo run -p sinkd-srv --target {{host}} -- --sync-root ~/sinkd-data
 
-# Collect Linux release artifacts and write SHA256SUMS.
-dist:
-    bash pkg/dist.sh
-
-
 version:
     # currently versioned together, plan to break this out
-    @bump update scenario/Cargo.toml
-    @bump update sinkd-client/Cargo.toml
-    @bump update sinkd-server/Cargo.toml
-    @bump update sinkd-core/Cargo.toml
-    @bump update sinkd-proto/Cargo.toml
-    @bump update sinkd-reflect/Cargo.toml
-    @bump update sinkd-reflect-sys/Cargo.toml
-    @bump update sinkd-ui/Cargo.toml
+    @bump update test/scenario/Cargo.toml
+    @bump update src/client/Cargo.toml
+    @bump update src/server/Cargo.toml
+    @bump update src/core/Cargo.toml
+    @bump update src/proto/Cargo.toml
+    @bump update src/reflect-jobs/Cargo.toml
+    @bump update src/reflect-bind/Cargo.toml
+    @bump update src/ui/Cargo.toml
 
 bump PART:
     #!/usr/bin/env bash

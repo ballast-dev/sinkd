@@ -7,11 +7,11 @@ export COPYFILE_DISABLE=1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
-OUT="${ROOT}/pkg/artifacts"
+OUT="${ROOT}/dist"
 mkdir -p "${OUT}"
 
 if [[ "$(uname -s)" == Darwin ]]; then
-  python3 "${ROOT}/sinkd-ui/assets/brand/build-macos-icon.py"
+  python3 "${ROOT}/src/ui/assets/brand/build-macos-icon.py"
 fi
 
 if command -v bump >/dev/null 2>&1; then
@@ -78,7 +78,7 @@ cp "${UI}" "${APP}/Contents/MacOS/sinkd-ui"
 cp "${SINKD_BIN}" "${APP}/Contents/MacOS/sinkd"
 cp "${SINKD_SRV_BIN}" "${APP}/Contents/MacOS/sinkd-srv"
 chmod 755 "${APP}/Contents/MacOS/"*
-cp "${ROOT}/sinkd-ui/assets/brand/sinkd.icns" "${APP}/Contents/Resources/sinkd.icns"
+cp "${ROOT}/src/ui/assets/brand/sinkd.icns" "${APP}/Contents/Resources/sinkd.icns"
 
 cat >"${APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

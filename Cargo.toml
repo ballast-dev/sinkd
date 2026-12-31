@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "sinkd-reflect-sys",
-    "sinkd-reflect",
-    "sinkd-proto",
-    "sinkd-core",
-    "sinkd-client",
-    "sinkd-server",
-    "sinkd-ui",
-    "scenario",
+    "src/reflect-bind",
+    "src/reflect-jobs",
+    "src/proto",
+    "src/core",
+    "src/client",
+    "src/server",
+    "src/ui",
+    "test/scenario",
 ]
 
 [workspace.package]

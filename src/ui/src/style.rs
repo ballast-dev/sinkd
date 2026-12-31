@@ -293,7 +293,7 @@ pub fn input(_: &Theme, status: text_input::Status) -> text_input::Style {
 mod tests {
     #[test]
     fn hub_page_uses_the_same_colors() {
-        let css = include_str!("../../sinkd-server/web/app.css");
+        let css = include_str!("../../server/web/app.css");
         for (name, value) in [
             ("--bg", "#111517"),
             ("--pane", "#0d1113"),

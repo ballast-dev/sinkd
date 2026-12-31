@@ -38,9 +38,9 @@ serde.workspace = true
 serde_json.workspace = true
 socket2 = "0.5"
 tokio-rustls = "0.26"
-sinkd-core = { path = "../sinkd-core" }
-sinkd-proto = { path = "../sinkd-proto" }
-sinkd-reflect = { path = "../sinkd-reflect" }
+sinkd-core = { path = "../core" }
+sinkd-proto = { path = "../proto" }
+sinkd-reflect = { path = "../reflect-jobs" }
 tokio.workspace = true
 toml.workspace = true
 zenoh.workspace = true

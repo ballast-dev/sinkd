@@ -9,4 +9,4 @@ just build
 just scenario
 ```
 
-`just build` builds the workspace for the host target. `just docker build` builds static musl `sinkd` / `sinkd-srv` in Docker. `just scenario` runs the host tests, then the Alpine compose suite.
+`just build` builds the workspace for the host target. `just test` runs workspace tests (musl on CI). `just test-ui` runs `sinkd-ui` tests. `just scenario` runs the Alpine compose suite under `test/docker/`. Linux and desktop packages from `just pkg build` land in `dist/`.

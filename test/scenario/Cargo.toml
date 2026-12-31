@@ -14,9 +14,13 @@ publish = false
 
 [dev-dependencies]
 serde_json.workspace = true
-sinkd = { path = "../sinkd-client" }
+sinkd = { path = "../../src/client" }
 tempfile = "3"
 tokio = { workspace = true }
+
+[[test]]
+name = "two_node"
+path = "src/two_node.rs"
 
 [lints]
 workspace = true
