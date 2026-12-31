@@ -19,10 +19,6 @@ build TARGET=host:
 build-ui TARGET=host:
     cargo build --workspace --release --locked --target {{TARGET}} -p sinkd-ui
 
-# # Alpine compose suite (see test/justfile)
-# scenario *cases:
-#     just tests docker {{cases}}
-
 clean:
     cargo clean --workspace
     rm -rf test/docker/bin
