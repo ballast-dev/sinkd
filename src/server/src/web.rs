@@ -584,16 +584,7 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
 
 async fn dashboard(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     require_admin(&web, &headers).await?;
-    let cached = web.usage.lock().await.as_ref().cloned();
-    let usage = if let Some((at, value)) = cached {
-        if at.elapsed() < Duration::from_secs(30) {
-            value
-        } else {
-            fresh_usage(&web).await?
-        }
-    } else {
-        fresh_usage(&web).await?
-    };
+    let usage = usage_snapshot(&web).await?;
     let (disk, devices, events, anchors) = {
         let hub = web.hub.lock().await;
         let disk = disk_space(&hub.sync_root).unwrap_or((0, 0));
@@ -638,16 +629,7 @@ async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Value>,
     let Some(Role::User(user)) = session_role(&web, &headers).await else {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "sign in as a user"));
     };
-    let cached = web.usage.lock().await.as_ref().cloned();
-    let usage = if let Some((at, value)) = cached {
-        if at.elapsed() < Duration::from_secs(30) {
-            value
-        } else {
-            fresh_usage(&web).await?
-        }
-    } else {
-        fresh_usage(&web).await?
-    };
+    let usage = usage_snapshot(&web).await?;
     let disk = {
         let hub = web.hub.lock().await;
         disk_space(&hub.sync_root).unwrap_or((0, 0))
@@ -668,6 +650,33 @@ async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Value>,
         "bytes": bytes,
         "anchors": anchors,
     })))
+}
+
+async fn usage_snapshot(web: &Web) -> Result<Value, ApiError> {
+    let live = {
+        let hub = web.hub.lock().await;
+        let mut keys: Vec<String> = hub.anchors.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let cached = web.usage.lock().await.as_ref().cloned();
+    if let Some((at, value)) = cached {
+        if at.elapsed() < Duration::from_secs(30) && cached_anchor_keys(&value) == live {
+            return Ok(value);
+        }
+    }
+    fresh_usage(web).await
+}
+
+fn cached_anchor_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value["anchors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["key"].as_str().map(str::to_string))
+        .collect();
+    keys.sort();
+    keys
 }
 
 async fn fresh_usage(web: &Web) -> Result<Value, ApiError> {

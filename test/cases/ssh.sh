@@ -5,6 +5,8 @@ if compose exec -T alice sh -c 'command -v reflect >/dev/null'; then
         printf "Host server\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n" > /root/.ssh/config'
     pub=$(compose exec -T alice cat /root/.ssh/id_ed25519.pub)
     compose exec -T -e PUB="$pub" server sh -c '
+        # adduser -D leaves tony locked; sshd then rejects the offered key.
+        passwd -u tony
         install -d -o tony -g tony -m 700 /home/tony/.ssh
         echo "$PUB" > /home/tony/.ssh/authorized_keys
         chown tony:tony /home/tony/.ssh/authorized_keys && chmod 600 /home/tony/.ssh/authorized_keys
