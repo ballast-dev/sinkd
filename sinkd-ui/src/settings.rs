@@ -214,7 +214,7 @@ pub fn pair_target(app: &App, submit: Message) -> Element<'_, Message> {
             "Server link",
             input("sinkd://...", &app.pair_link, Message::PairLink).on_submit(submit),
         )
-        .width(Length::FillPortion(2)),
+        .width(Length::FillPortion(3)),
     ]
     .spacing(10)
     .align_y(Alignment::End)
@@ -227,8 +227,8 @@ pub fn pair_account(app: &App, submit: Message) -> Element<'_, Message> {
             "Username",
             input("Username", &app.pair_user, Message::PairUser)
         )
-        .width(Length::FillPortion(1)),
-        field("Password", secret_field(app, submit)).width(Length::FillPortion(1)),
+        .width(Length::Fill),
+        field("Password", secret_field(app, submit)).width(Length::Fill),
     ]
     .spacing(12)
     .into()

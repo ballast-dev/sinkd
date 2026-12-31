@@ -14,7 +14,7 @@ pub fn page(app: &App) -> Element<'_, Message> {
             .color(style::MUTED),
     ]
     .spacing(16)
-    .max_width(640);
+    .max_width(720);
 
     if app.setup_hub.is_none() {
         col = col.push(

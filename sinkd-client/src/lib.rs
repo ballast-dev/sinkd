@@ -188,8 +188,8 @@ pub async fn pair_with(
     let status = read_frame(&mut sock).await?;
     if status != b"ok" {
         let message = String::from_utf8_lossy(&status);
-        return Err(if message.is_empty() {
-            "pair rejected".into()
+        return Err(if message.is_empty() || status == b"no" {
+            "pair code rejected".into()
         } else {
             message.into_owned()
         });

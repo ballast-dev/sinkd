@@ -233,7 +233,7 @@ pub fn start() -> Result<(), String> {
     Err(text
         .lines()
         .rev()
-        .find(|line| line.contains("sinkd:"))
+        .find(|line| !line.trim().is_empty())
         .unwrap_or("sinkd exited at startup")
         .to_string())
 }
