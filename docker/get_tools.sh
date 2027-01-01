@@ -24,7 +24,8 @@ EOF
 chmod +x "$wrap/curl"
 export PATH="$wrap:$PATH"
 
-curl https://just.systems/install.sh | bash -s -- --to /usr/local/bin
+curl "https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-$(uname -m)-unknown-linux-musl.tar.gz" |
+    tar -xz -C /usr/local/bin just
 
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 curl -o /usr/local/bin/bump "https://github.com/krakjn/bump/releases/download/v9.3.1/bump-linux-${arch}"

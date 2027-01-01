@@ -286,6 +286,7 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
             }
             accepted = data_listener.accept() => {
                 if let Ok((sock, addr)) = accepted {
+                    log::debug!("data {addr}: connected");
                     let hub = Arc::clone(&hub);
                     let session = session.clone();
                     let server_id = identity.id.clone();
@@ -462,6 +463,8 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
             message: "protocol version mismatch".into(),
         };
     }
+    // `Body` carries no secret, token, or key.
+    log::debug!("request from {}: {:?}", request.client_id, request.body);
     match &request.body {
         Body::Push {
             name,
@@ -604,6 +607,7 @@ async fn grant(
     } else {
         None
     };
+    log::debug!("{key}: granted at head {head}, client_sends={client_sends}");
     locked.permits.insert(
         token,
         Permit {
@@ -942,6 +946,7 @@ async fn get_grant(
     } else {
         None
     };
+    log::debug!("{anchor_key}: granted get at head {head}");
     locked.permits.insert(
         token,
         Permit {
@@ -1011,6 +1016,7 @@ async fn handle_data(
         update_only,
         ignore,
     } = kind;
+    log::debug!("{anchor_key}: transfer for {client_id}, client_sends={client_sends}");
     let side = if client_sends {
         Side::Receive
     } else {
