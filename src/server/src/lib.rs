@@ -132,6 +132,11 @@ fn listen(bind: &str, port: u16) -> Result<TcpListener, String> {
     if addr.is_ipv6() {
         let _ = socket.set_only_v6(false);
     }
+    // A restarted hub must get its ports back while old connections are in
+    // TIME_WAIT. std and tokio set this; a hand-built socket does not.
+    socket
+        .set_reuse_address(true)
+        .map_err(|e| format!("{text}: {e}"))?;
     socket
         .bind(&addr.into())
         .map_err(|e| format!("{text}: {e}"))?;
