@@ -31,6 +31,12 @@ fn file_events_alone_deliver_a_change() {
     hub.start_clients(&mut [&mut cli]);
     cli.write("event.txt", "seen\n");
     hub.wait("the file event was lost", &[&cli], || hub.has("event.txt"));
+
+    // A scan must not raise events of its own, or the client never idles.
+    thread::sleep(Duration::from_secs(2));
+    let before = cli.passes();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(cli.passes(), before, "an idle client kept syncing");
 }
 
 #[test]

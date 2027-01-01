@@ -504,6 +504,15 @@ impl Client {
         text
     }
 
+    /// Sync passes finished so far, over all anchors.
+    pub fn passes(&self) -> u64 {
+        self.anchors()
+            .expect("client status")
+            .iter()
+            .filter_map(|row| row["passes"].as_u64())
+            .sum()
+    }
+
     /// The anchor rows of `sinkd status`, once the client answers.
     fn anchors(&self) -> Option<Vec<serde_json::Value>> {
         let line = sinkd_client::status_running(&self.run).ok()?;

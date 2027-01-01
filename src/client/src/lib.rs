@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify::RecursiveMode;
+use notify::event::{AccessKind, AccessMode};
+use notify::{EventKind, RecursiveMode};
 use notify_debouncer_full::new_debouncer;
 use sinkd_core::ClientSettings;
 use sinkd_core::{
@@ -453,6 +454,11 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
             }
             let Ok(events) = result else { return };
             for event in events {
+                // inotify reports our own scans as opens; syncing on those never ends.
+                if matches!(event.event.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write))
+                {
+                    continue;
+                }
                 for path in event.event.paths {
                     let _ = tx.send(path);
                 }
@@ -801,6 +807,7 @@ async fn merge_anchor(
             continue;
         }
         let synced = agreed(
+            &merged.files,
             &sinkd_core::scan_with(&watch.path, &rules).files,
             &tree_map(&final_hub),
         );
@@ -1131,16 +1138,20 @@ fn root_stamp(root: &Path) -> Result<String, String> {
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
 }
 
+/// The base for the next merge: each hub file this side has held, either after
+/// the pull or now. A change made in between stays a local change.
 fn agreed(
-    local: &std::collections::BTreeMap<String, FileMeta>,
+    after_pull: &std::collections::BTreeMap<String, FileMeta>,
+    now: &std::collections::BTreeMap<String, FileMeta>,
     hub: &std::collections::BTreeMap<String, FileMeta>,
 ) -> sinkd_core::Manifest {
-    let mut files = std::collections::BTreeMap::new();
-    for (path, meta) in local {
-        if hub.get(path) == Some(meta) {
-            files.insert(path.clone(), *meta);
-        }
-    }
+    let files = hub
+        .iter()
+        .filter(|(path, meta)| {
+            after_pull.get(*path) == Some(*meta) || now.get(*path) == Some(*meta)
+        })
+        .map(|(path, meta)| (path.clone(), *meta))
+        .collect();
     sinkd_core::Manifest { files }
 }
 
@@ -1539,5 +1550,23 @@ mod place {
         place_download(&staging, &out, true).unwrap();
         assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"a");
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod base {
+    use super::{agreed, FileMeta};
+
+    #[test]
+    fn a_change_made_during_a_pass_keeps_its_base() {
+        let side = |mtime| {
+            std::collections::BTreeMap::from([("a".to_string(), FileMeta { size: 1, mtime })])
+        };
+        let (pulled, edited) = (side(1), side(2));
+        // Edited after the pull: the pulled copy is still the base.
+        assert_eq!(agreed(&pulled, &edited, &pulled).files, pulled);
+        // Pushed during this pass: the current copy is the base.
+        assert_eq!(agreed(&pulled, &edited, &edited).files, edited);
+        assert!(agreed(&pulled, &pulled, &edited).files.is_empty());
     }
 }
