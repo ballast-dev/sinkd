@@ -54,7 +54,3 @@ assert_absent() {
         exit 1
     fi
 }
-
-fingerprint() {
-    compose exec -T server cat /var/lib/sinkd-srv/fingerprint | tr -d '\n'
-}

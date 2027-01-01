@@ -529,9 +529,12 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     let mut rescan = tokio::time::interval(Duration::from_secs(rescan_secs));
     rescan.tick().await;
 
-    if let Err(e) = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches).await {
-        log::warn!("watch list: {e}");
-    }
+    // The first call right after connecting can find no route to the hub yet,
+    // so an unreported list is sent again on each rescan.
+    let mut reported = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches)
+        .await
+        .map_err(|e| log::warn!("watch list: {e}"))
+        .is_ok();
 
     // Watch events and the 30s rescan miss a clean folder the hub has never
     // seen, including one whose local basis is left over from an older hub.
@@ -550,7 +553,6 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
         )
         .await
         {
-            live.fail(&key_of(watch), &e);
             log::warn!("{}: {e}", watch.path.display());
         }
     }
@@ -586,12 +588,13 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                             }
                         }
                         watches = next;
-                        if let Err(e) = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches).await {
-                            log::warn!("watch list: {e}");
-                        }
+                        live.set_anchors(&watches);
+                        reported = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches)
+                            .await
+                            .map_err(|e| log::warn!("watch list: {e}"))
+                            .is_ok();
                         for watch in &watches {
                             if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, watch, true, &applying, &live, &paused).await {
-                                live.fail(&key_of(watch), &e);
                                 log::warn!("{}: {e}", watch.path.display());
                             }
                         }
@@ -607,7 +610,6 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     }
                     // force is false so a pull's own writes, once the manifest matches, do not push again.
                     if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, &watch, false, &applying, &live, &paused).await {
-                        live.fail(&key_of(&watch), &e);
                         log::warn!("{}: {e}", watch.path.display());
                     }
                 }
@@ -641,15 +643,19 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     )
                     .await;
                     if let Err(e) = result {
-                        live.fail(&key_of(&watch), &e);
                         log::warn!("pull {}: {e}", watch.path.display());
                     }
                 }
             }
             _ = rescan.tick() => {
+                if !reported {
+                    reported = report_watch(&session, &rpc, &bundle.id, &bundle.secret, &watches)
+                        .await
+                        .map_err(|e| log::warn!("watch list: {e}"))
+                        .is_ok();
+                }
                 for watch in &watches.clone() {
                     if let Err(e) = sync_anchor(&session, &rpc, &settings, &bundle.id, &bundle.secret, watch, false, &applying, &live, &paused).await {
-                        live.fail(&key_of(watch), &e);
                         log::warn!("rescan {}: {e}", watch.path.display());
                     }
                 }
@@ -716,8 +722,30 @@ async fn sync_anchor(
         return Ok(());
     }
     let key = key_of(watch);
+    let result = merge_anchor(
+        session, rpc, settings, client_id, secret, watch, force, applying, live, paused,
+    )
+    .await;
+    live.passed(&key, result.as_ref().err().map(String::as_str));
+    result
+}
+
+async fn merge_anchor(
+    session: &zenoh::Session,
+    rpc: &str,
+    settings: &ClientSettings,
+    client_id: &str,
+    secret: &[u8; 32],
+    watch: &Watch,
+    force: bool,
+    applying: &AtomicBool,
+    live: &Arc<status::Live>,
+    paused: &AtomicBool,
+) -> Result<(), String> {
+    let key = key_of(watch);
     let manifest_file = manifest_path(&settings.state_dir, &key);
     for _ in 0..5 {
+        live.stage(&key, "tree");
         let (head, hub_id, hub_files) = fetch_tree(session, rpc, client_id, secret, watch).await?;
         let mut manifest = sinkd_core::manifest::load(&manifest_file);
         if reset_base(&settings.state_dir, &key, &watch.path, &hub_id)? {
@@ -737,6 +765,7 @@ async fn sync_anchor(
         let aside = settings.state_dir.join("merge-aside").join(&key);
         let _ = std::fs::remove_dir_all(&aside);
         apply_before_pull(&watch.path, &aside, &plan)?;
+        live.stage(&key, "pull");
         pull(
             session, rpc, settings, client_id, secret, watch, true, false, applying, live, paused,
         )
@@ -744,6 +773,7 @@ async fn sync_anchor(
         apply_after_pull(&watch.path, &aside, &plan)?;
         let _ = std::fs::remove_dir_all(&aside);
         let merged = sinkd_core::scan_with(&watch.path, &rules);
+        live.stage(&key, "tree");
         let (next_head, next_id, next_hub) =
             fetch_tree(session, rpc, client_id, secret, watch).await?;
         if next_id != hub_id {
@@ -753,6 +783,7 @@ async fn sync_anchor(
         if merged.files == next_map {
             write_basis(&settings.state_dir, &key, next_head)?;
         } else {
+            live.stage(&key, "push");
             match push_tree(
                 session, rpc, settings, client_id, secret, watch, next_head, applying, live,
             )
@@ -764,6 +795,7 @@ async fn sync_anchor(
                 }
             }
         }
+        live.stage(&key, "tree");
         let (_, final_id, final_hub) = fetch_tree(session, rpc, client_id, secret, watch).await?;
         if final_id != hub_id {
             continue;

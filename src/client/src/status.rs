@@ -15,6 +15,23 @@ struct AnchorStatus {
     path: String,
     last_sync: Option<i64>,
     error: Option<String>,
+    /// What the current sync pass is waiting on: `tree`, `pull`, or `push`.
+    stage: Option<&'static str>,
+    /// Completed sync passes, successful or not.
+    passes: u64,
+}
+
+impl AnchorStatus {
+    fn new(watch: &Watch) -> Self {
+        Self {
+            key: key_of(watch),
+            path: watch.path.display().to_string(),
+            last_sync: None,
+            error: None,
+            stage: None,
+            passes: 0,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -43,15 +60,7 @@ impl Live {
         let state = DaemonStatus {
             hub: "offline".into(),
             paused: false,
-            anchors: watches
-                .iter()
-                .map(|watch| AnchorStatus {
-                    key: key_of(watch),
-                    path: watch.path.display().to_string(),
-                    last_sync: None,
-                    error: None,
-                })
-                .collect(),
+            anchors: watches.iter().map(AnchorStatus::new).collect(),
             transfer: None,
             conflicts: count_conflicts(),
         };
@@ -90,6 +99,54 @@ impl Live {
             return;
         };
         state.paused = paused;
+        drop(state);
+        self.publish();
+    }
+
+    /// Keeps the history of anchors that stay and adds rows for new ones.
+    pub fn set_anchors(&self, watches: &[Watch]) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.anchors = watches
+            .iter()
+            .map(|watch| {
+                let mut row = AnchorStatus::new(watch);
+                if let Some(old) = state.anchors.iter().find(|old| old.key == row.key) {
+                    row.last_sync = old.last_sync;
+                    row.error.clone_from(&old.error);
+                    row.passes = old.passes;
+                }
+                row
+            })
+            .collect();
+        drop(state);
+        self.publish();
+    }
+
+    pub fn stage(&self, anchor: &str, stage: &'static str) {
+        log::debug!("{anchor}: {stage}");
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(row) = state.anchors.iter_mut().find(|row| row.key == anchor) {
+            row.stage = Some(stage);
+        }
+        drop(state);
+        self.publish();
+    }
+
+    /// One sync pass returned. `error` replaces whatever the row showed before.
+    pub fn passed(&self, anchor: &str, error: Option<&str>) {
+        log::debug!("{anchor}: pass done");
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(row) = state.anchors.iter_mut().find(|row| row.key == anchor) {
+            row.stage = None;
+            row.passes += 1;
+            row.error = error.map(str::to_string);
+        }
         drop(state);
         self.publish();
     }
@@ -206,5 +263,30 @@ mod tests {
         live.fail(&key, "disk full");
         let value: serde_json::Value = serde_json::from_str(&rx.borrow()).unwrap();
         assert_eq!(value["anchors"][0]["error"], "disk full");
+    }
+
+    #[test]
+    fn a_pass_reports_its_stage_and_count_across_a_reload() {
+        let watch = |name: &str| Watch {
+            path: PathBuf::from(name),
+            typed: name.into(),
+            ignore: Vec::new(),
+        };
+        let (live, rx) = Live::open(&[watch("/data/notes")]);
+        let key = key_of(&watch("/data/notes"));
+        let anchors = || -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&rx.borrow()).unwrap()["anchors"].clone()
+        };
+        live.stage(&key, "tree");
+        assert_eq!(anchors()[0]["stage"], "tree");
+        live.passed(&key, Some("offline"));
+        assert!(anchors()[0]["stage"].is_null());
+        assert_eq!(anchors()[0]["passes"], 1);
+        assert_eq!(anchors()[0]["error"], "offline");
+        live.set_anchors(&[watch("/data/notes"), watch("/data/more")]);
+        live.passed(&key, None);
+        assert_eq!(anchors()[0]["passes"], 2);
+        assert!(anchors()[0]["error"].is_null());
+        assert_eq!(anchors()[1]["passes"], 0);
     }
 }

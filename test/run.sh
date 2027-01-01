@@ -1,6 +1,8 @@
 #!/bin/bash
+# The cases that need containers: a packet capture and a real sshd.
+# Everything else is in scenario/src/cases (`just test bins`).
 #   bash run.sh           # every case
-#   bash run.sh sync cli  # named cases
+#   bash run.sh ssh       # named cases
 set -euo pipefail
 cd "$(dirname "$0")"
 # shellcheck source=lib.sh
@@ -11,16 +13,16 @@ bash ./prep-bins.sh
 cleanup() {
     status=$?
     if [[ "$status" -ne 0 ]]; then
-        compose --profile carol --profile laptop --profile sam logs || true
+        compose logs || true
     fi
-    compose --profile carol --profile laptop --profile sam down -v || true
+    compose down -v || true
     exit "$status"
 }
 trap cleanup EXIT
 
 cases=("$@")
 if [[ ${#cases[@]} -eq 0 ]]; then
-    cases=(pair sync admin homes accounts cli wipe encrypt ssh)
+    cases=(encrypt ssh)
 fi
 
 compose up -d --build server alice bob
