@@ -10,6 +10,10 @@ bins TARGET=host:
 ui TARGET=host:
     cargo test --manifest-path {{source_directory()}}/../Cargo.toml -p sinkd-ui --target {{TARGET}}
 
+# seeded engine simulator
+sim TARGET=host:
+    cargo test --manifest-path {{source_directory()}}/../Cargo.toml -p sim --target {{TARGET}} -- --nocapture
+
 # Alpine compose suite. Optional leading docker; then case names.
 scenario *cases:
     #!/usr/bin/env bash

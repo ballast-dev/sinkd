@@ -102,6 +102,10 @@ fn bindgen_header(header: &std::path::Path, includes: &[PathBuf]) {
         header_text.contains("reflect_aegis_open"),
         "reflect.h has no reflect_aegis_open; sinkd needs the AEGIS transfer seal",
     );
+    assert!(
+        header_text.contains("REFLECT_HAS_RESUME"),
+        "reflect.h has no REFLECT_HAS_RESUME; sinkd needs safe writes and resume",
+    );
     let mut builder = bindgen::Builder::default()
         .header(header.to_string_lossy())
         .allowlist_function("reflect_.*")

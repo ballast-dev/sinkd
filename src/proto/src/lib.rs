@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -14,25 +14,25 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Body {
-    Push {
-        /// Typed anchor path, such as `~/notes` or `/etc/something`.
+    Tree {
         name: String,
-        path: String,
-        basis: u64,
-        #[serde(default)]
-        ignore: Vec<String>,
-        #[serde(default)]
-        encryption: bool,
+        known_head: u64,
     },
     Pull {
         name: String,
-        path: String,
-        delete: bool,
-        update_only: bool,
-        #[serde(default)]
-        ignore: Vec<String>,
+        paths: Vec<String>,
         #[serde(default)]
         encryption: bool,
+    },
+    Push {
+        name: String,
+        changes: Vec<Change>,
+        #[serde(default)]
+        encryption: bool,
+    },
+    Commit {
+        token: [u8; 16],
+        paths: Vec<String>,
     },
     Anchors,
     List {
@@ -56,11 +56,23 @@ pub enum Body {
         name: String,
         delete: bool,
     },
-    /// File list for a three-way merge. Creates the anchor if it is new.
-    Tree {
-        name: String,
-        path: String,
-    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub base: Option<[u8; 32]>,
+    pub new: Option<WireEntry>,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEntry {
+    pub kind: u8,
+    pub hash: [u8; 32],
+    pub size: u64,
+    pub exec: bool,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,9 +95,18 @@ pub enum Reply {
         /// Per-transfer AEGIS key. `None` leaves file bytes in the clear.
         key: Option<[u8; 16]>,
     },
-    Behind {
+    Need {
+        data_port: u16,
+        token: [u8; 16],
         head: u64,
+        need: Vec<String>,
+        key: Option<[u8; 16]>,
     },
+    Unchanged {
+        head: u64,
+        id: String,
+    },
+    Busy,
     Failed {
         message: String,
     },
@@ -98,15 +119,23 @@ pub enum Reply {
     Tree {
         head: u64,
         id: String,
+        now: i64,
         files: Vec<TreeFile>,
+    },
+    Committed {
+        head: u64,
+    },
+    Rejected {
+        paths: Vec<String>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeFile {
     pub path: String,
-    pub size: u64,
-    pub mtime: i64,
+    pub entry: WireEntry,
+    pub edit_ms: i64,
+    pub writer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,9 +202,18 @@ mod tests {
             secret: [7; 32],
             body: Body::Push {
                 name: "~/notes".to_string(),
-                path: "/data".to_string(),
-                basis: 3,
-                ignore: vec!["skip/".to_string()],
+                changes: vec![Change {
+                    path: "a.txt".into(),
+                    base: None,
+                    new: Some(WireEntry {
+                        kind: 0,
+                        hash: [1; 32],
+                        size: 3,
+                        exec: false,
+                        target: String::new(),
+                    }),
+                    age_ms: 4,
+                }],
                 encryption: false,
             },
         };
@@ -221,10 +259,18 @@ mod tests {
         let tree = Reply::Tree {
             head: 2,
             id: "abc".into(),
+            now: 9,
             files: vec![TreeFile {
                 path: "note.txt".into(),
-                size: 3,
-                mtime: 9,
+                entry: WireEntry {
+                    kind: 0,
+                    hash: [2; 32],
+                    size: 3,
+                    exec: false,
+                    target: String::new(),
+                },
+                edit_ms: 9,
+                writer: "hub".into(),
             }],
         };
         assert_eq!(decode::<Reply>(&encode(&tree).unwrap()).unwrap(), tree);

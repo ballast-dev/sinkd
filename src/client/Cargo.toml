@@ -28,6 +28,7 @@ log.workspace = true
 notify = "8"
 notify-debouncer-full = "0.5"
 sinkd-core = { path = "../core" }
+sinkd-engine = { path = "../engine" }
 sinkd-proto = { path = "../proto" }
 serde.workspace = true
 serde_json.workspace = true

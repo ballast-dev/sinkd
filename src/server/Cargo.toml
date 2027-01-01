@@ -39,6 +39,7 @@ serde_json.workspace = true
 socket2 = "0.5"
 tokio-rustls = "0.26"
 sinkd-core = { path = "../core" }
+sinkd-engine = { path = "../engine" }
 sinkd-proto = { path = "../proto" }
 sinkd-reflect = { path = "../reflect-jobs" }
 tokio.workspace = true

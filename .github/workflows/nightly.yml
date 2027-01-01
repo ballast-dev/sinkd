@@ -1,0 +1,46 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Environment (deps)
+        run: bash docker/get_deps.sh debian
+
+      - name: Setup Environment (tools)
+        env:
+          GITHUB_TOKEN: ${{ secrets.BALLAST_RO_TOKEN }}
+        run: bash docker/get_tools.sh
+
+      - name: Random simulator seeds
+        env:
+          SINKD_SIM_SEEDS: "1000"
+          SINKD_SIM_RANDOM: "1"
+        run: just test sim x86_64-unknown-linux-musl
+
+      - name: Soak
+        run: cargo test --manifest-path Cargo.toml -p scenario --target x86_64-unknown-linux-musl --test two_node cases::soak::soak_keeps_every_edit -- --exact --ignored --nocapture
+
+      - name: Docker encrypt and ssh
+        run: just test scenario docker encrypt ssh
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-logs
+          path: |
+            test/bin
+            /tmp
+          if-no-files-found: ignore

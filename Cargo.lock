@@ -5973,6 +5973,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sim"
+version = "0.8.0"
+dependencies = [
+ "sinkd-core",
+ "sinkd-engine",
+ "tempfile",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6022,6 +6031,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sinkd-core",
+ "sinkd-engine",
  "sinkd-proto",
  "sinkd-reflect",
  "tokio",
@@ -6037,7 +6047,6 @@ dependencies = [
  "argon2",
  "libc",
  "log",
- "postcard",
  "rcgen",
  "serde",
  "sha2 0.10.9",
@@ -6045,6 +6054,19 @@ dependencies = [
  "tokio",
  "toml",
  "zenoh",
+]
+
+[[package]]
+name = "sinkd-engine"
+version = "0.8.0"
+dependencies = [
+ "libc",
+ "log",
+ "postcard",
+ "serde",
+ "sha2 0.10.9",
+ "sinkd-core",
+ "tempfile",
 ]
 
 [[package]]
@@ -6092,6 +6114,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sinkd-core",
+ "sinkd-engine",
  "sinkd-proto",
  "sinkd-reflect",
  "socket2 0.5.10",

@@ -13,14 +13,15 @@ use sinkd_core::{
     issue_device, load_peers, open_session, random_bytes, secrets_eq, serve, socket_path, Role,
     Rules, ServerSettings,
 };
+use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange};
 use sinkd_proto::{
-    decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, EntryInfo, HeadEvent, Reply,
-    Request, TreeFile, WatchAnchor, VERSION,
+    decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, Change, EntryInfo, HeadEvent,
+    Reply, Request, TreeFile, WatchAnchor, WireEntry, VERSION,
 };
-use sinkd_reflect::{sync_socket_keyed, Opts, Side};
+use sinkd_reflect::{Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex, OwnedMutexGuard};
+use tokio::sync::{watch, Mutex};
 use tokio::time::timeout;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -53,22 +54,26 @@ fn new_anchor_id() -> String {
     random_bytes::<16>().map_or_else(|_| "0".into(), |bytes| sinkd_core::hex_encode(&bytes))
 }
 
+#[derive(Clone)]
 enum JobKind {
     Reflect {
         client_sends: bool,
         delete: bool,
         update_only: bool,
         ignore: Vec<String>,
+        paths: Vec<String>,
+        changes: Vec<Change>,
+        staging: bool,
     },
 }
 
+#[derive(Clone)]
 struct Permit {
     dir: PathBuf,
     anchor_key: String,
     client_id: String,
     kind: JobKind,
     key: Option<[u8; 16]>,
-    guard: OwnedMutexGuard<()>,
 }
 
 struct Recent {
@@ -92,6 +97,8 @@ struct DeviceWatch {
 struct Hub {
     anchors: HashMap<String, Anchor>,
     permits: HashMap<[u8; 16], Permit>,
+    /// Folder key of the last successful commit, keyed by the push token.
+    committed: HashMap<[u8; 16], String>,
     peers: HashMap<String, [u8; 32]>,
     users: HashMap<String, String>,
     sync_root: PathBuf,
@@ -185,9 +192,20 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let (pair_tx, pair_rx) = watch::channel(0_u64);
+    {
+        let store = HubStore::new(settings.sync_root.clone(), settings.state_dir.clone());
+        if let Ok(anchors) = load_anchors(&settings.sync_root) {
+            for key in anchors.keys() {
+                if let Err(e) = store.recover(key) {
+                    log::warn!("recover {key}: {e}");
+                }
+            }
+        }
+    }
     let hub: SharedHub = Arc::new(Mutex::new(Hub {
         anchors: load_anchors(&settings.sync_root)?,
         permits: HashMap::new(),
+        committed: HashMap::new(),
         peers: load_peers(&settings.state_dir)?,
         users: load_users(&settings.state_dir)?,
         sync_root: settings.sync_root.clone(),
@@ -307,8 +325,23 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
                 let hub = Arc::clone(&hub);
                 let rpc = rpc.clone();
                 let data_port = settings.data_port;
+                let session = session.clone();
+                let server_id = identity.id.clone();
                 tokio::spawn(async move {
-                    let reply = answer(&hub, data_port, query.payload()).await;
+                    let payload = query.payload().cloned();
+                    let reply = answer(&hub, data_port, payload.as_ref()).await;
+                    if let Reply::Committed { head } = &reply {
+                        if let Some(payload) = payload.as_ref() {
+                            if let Ok(request) = decode::<Request>(&payload.to_bytes()) {
+                                if let Body::Commit { token, .. } = request.body {
+                                    publish_commit(
+                                        &hub, &session, &server_id, &request, token, *head,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                     if let Ok(bytes) = encode(&reply) {
                         let _ = query.reply(&rpc, bytes).await;
                     }
@@ -473,49 +506,15 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
     match &request.body {
         Body::Push {
             name,
-            path,
-            basis,
-            ignore,
+            changes,
             encryption,
-        } => {
-            grant(
-                hub,
-                data_port,
-                &request,
-                name,
-                path,
-                ignore.clone(),
-                Some(*basis),
-                true,
-                true,
-                false,
-                *encryption,
-            )
-            .await
-        }
+        } => push_grant(hub, data_port, &request, name, changes, *encryption).await,
         Body::Pull {
             name,
-            path,
-            delete,
-            update_only,
-            ignore,
+            paths,
             encryption,
-        } => {
-            grant(
-                hub,
-                data_port,
-                &request,
-                name,
-                path,
-                ignore.clone(),
-                None,
-                false,
-                *delete,
-                *update_only,
-                *encryption,
-            )
-            .await
-        }
+        } => pull_grant(hub, data_port, &request, name, paths, *encryption).await,
+        Body::Commit { token, paths } => commit(hub, &request, *token, paths).await,
         Body::Anchors => list_anchors(hub, &request).await,
         Body::List { anchor_key, dir } => list_dir(hub, &request, anchor_key, dir).await,
         Body::Get {
@@ -525,94 +524,116 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
         } => get_grant(hub, data_port, &request, anchor_key, path, *encryption).await,
         Body::Watch { host, anchors } => set_watch(hub, &request, host, anchors).await,
         Body::Drop { name, delete } => drop_watch(hub, &request, name, *delete).await,
-        Body::Tree { name, path } => tree(hub, &request, name, path).await,
+        Body::Tree { name, known_head } => tree(hub, &request, name, *known_head).await,
     }
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
-async fn grant(
+async fn pull_grant(
     hub: &SharedHub,
     data_port: u16,
     request: &Request,
     name: &str,
-    path: &str,
-    ignore: Vec<String>,
-    basis: Option<u64>,
-    client_sends: bool,
-    delete: bool,
-    update_only: bool,
+    paths: &[String],
     encryption: bool,
 ) -> Reply {
+    match open_transfer(hub, request, name, paths, Vec::new(), false, false, encryption).await {
+        Ok((token, head, key, _)) => Reply::Granted {
+            data_port,
+            token,
+            head,
+            client_sends: false,
+            delete: false,
+            update_only: false,
+            dir: false,
+            key,
+        },
+        Err(reply) => reply,
+    }
+}
+
+async fn push_grant(
+    hub: &SharedHub,
+    data_port: u16,
+    request: &Request,
+    name: &str,
+    changes: &[Change],
+    encryption: bool,
+) -> Reply {
+    let paths: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
+    match open_transfer(hub, request, name, &paths, changes.to_vec(), true, true, encryption).await
+    {
+        Ok((token, head, key, need)) => Reply::Need {
+            data_port,
+            token,
+            head,
+            need,
+            key,
+        },
+        Err(reply) => reply,
+    }
+}
+
+async fn open_transfer(
+    hub: &SharedHub,
+    request: &Request,
+    name: &str,
+    paths: &[String],
+    changes: Vec<Change>,
+    client_sends: bool,
+    staging: bool,
+    encryption: bool,
+) -> Result<([u8; 16], u64, Option<[u8; 16]>, Vec<String>), Reply> {
     let user = {
         let mut locked = hub.lock().await;
-        match auth(&mut locked, request) {
-            Ok(user) => user,
-            Err(message) => return Reply::Failed { message },
-        }
+        auth(&mut locked, request).map_err(|message| Reply::Failed { message })?
     };
     let key = anchor_key(&user, name);
-    if let Err(e) = ensure_anchor(hub, &key, path, &user, false).await {
-        return Reply::Failed { message: e };
+    ensure_anchor(hub, &key, name, &user, false)
+        .await
+        .map_err(|message| Reply::Failed { message })?;
+    for path in paths {
+        if let Err(message) = safe_rel(path) {
+            return Err(Reply::Failed { message });
+        }
     }
-    let lock = {
-        let mut hub = hub.lock().await;
-        match auth(&mut hub, request) {
-            Ok(_) => {}
-            Err(message) => return Reply::Failed { message },
-        }
-        let Some(anchor) = hub.anchors.get(&key) else {
-            return Reply::Failed {
-                message: "missing anchor".into(),
-            };
-        };
-        if let Some(basis) = basis {
-            if basis != anchor.generation {
-                return Reply::Behind {
-                    head: anchor.generation,
-                };
-            }
-        }
-        Arc::clone(&anchor.lock)
-    };
-    let guard = lock.lock_owned().await;
     let mut locked = hub.lock().await;
+    auth(&mut locked, request).map_err(|message| Reply::Failed { message })?;
     let Some(anchor) = locked.anchors.get(&key) else {
-        return Reply::Failed {
+        return Err(Reply::Failed {
             message: "missing anchor".into(),
-        };
+        });
     };
-    if let Some(basis) = basis {
-        if basis != anchor.generation {
-            return Reply::Behind {
-                head: anchor.generation,
-            };
-        }
-    }
     let head = anchor.generation;
     let dir = locked.sync_root.join(&key);
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Reply::Failed {
+        return Err(Reply::Failed {
             message: e.to_string(),
-        };
+        });
     }
+    let store = HubStore::new(locked.sync_root.clone(), locked.state_dir.clone());
+    let engine_changes: Vec<PushChange> = changes.iter().map(engine_change).collect();
+    let need = if client_sends {
+        store.needed(&key, &engine_changes)
+    } else {
+        paths.to_vec()
+    };
     let Ok(token) = random_bytes::<16>() else {
-        return Reply::Failed {
+        return Err(Reply::Failed {
             message: "token entropy failed".into(),
-        };
+        });
     };
     let key_bytes = if encryption {
         match random_bytes::<16>() {
             Ok(key) => Some(key),
             Err(_) => {
-                return Reply::Failed {
+                return Err(Reply::Failed {
                     message: "key entropy failed".into(),
-                };
+                });
             }
         }
     } else {
         None
     };
-    log::debug!("{key}: granted at head {head}, client_sends={client_sends}");
     locked.permits.insert(
         token,
         Permit {
@@ -621,31 +642,74 @@ async fn grant(
             client_id: request.client_id.clone(),
             kind: JobKind::Reflect {
                 client_sends,
-                delete,
-                update_only,
-                ignore,
+                delete: false,
+                update_only: false,
+                ignore: Vec::new(),
+                paths: paths.to_vec(),
+                changes,
+                staging,
             },
             key: key_bytes,
-            guard,
         },
     );
     drop(locked);
     let hub = Arc::clone(hub);
+    let wait = if staging { 600 } else { 30 };
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(wait)).await;
         if hub.lock().await.permits.remove(&token).is_some() {
             log::info!("grant expired");
         }
     });
-    Reply::Granted {
-        data_port,
-        token,
-        head,
-        client_sends,
-        delete,
-        update_only,
-        dir: false,
-        key: key_bytes,
+    Ok((token, head, key_bytes, need))
+}
+
+async fn commit(hub: &SharedHub, request: &Request, token: [u8; 16], paths: &[String]) -> Reply {
+    let permit = {
+        let mut locked = hub.lock().await;
+        if let Err(message) = auth(&mut locked, request) {
+            return Reply::Failed { message };
+        }
+        locked.permits.remove(&token)
+    };
+    let Some(permit) = permit else {
+        return Reply::Failed {
+            message: "unknown or expired token".into(),
+        };
+    };
+    let JobKind::Reflect { changes, .. } = permit.kind;
+    let selected: Vec<PushChange> = changes
+        .iter()
+        .filter(|change| paths.iter().any(|path| path == &change.path))
+        .map(engine_change)
+        .collect();
+    let (lock, head, store) = {
+        let locked = hub.lock().await;
+        let Some(anchor) = locked.anchors.get(&permit.anchor_key) else {
+            return Reply::Failed {
+                message: "missing anchor".into(),
+            };
+        };
+        (
+            Arc::clone(&anchor.lock),
+            anchor.generation,
+            HubStore::new(locked.sync_root.clone(), locked.state_dir.clone()),
+        )
+    };
+    let _guard = lock.lock().await;
+    match store.commit(&permit.anchor_key, head, &permit.client_id, &selected) {
+        Ok(CommitReply::Committed { head }) => {
+            let mut locked = hub.lock().await;
+            if let Some(anchor) = locked.anchors.get_mut(&permit.anchor_key) {
+                anchor.generation = head;
+            }
+            locked.committed.insert(token, permit.anchor_key.clone());
+            let sync_root = locked.sync_root.clone();
+            let _ = save_anchors(&locked, &sync_root);
+            Reply::Committed { head }
+        }
+        Ok(CommitReply::Rejected { paths }) => Reply::Rejected { paths },
+        Err(message) => Reply::Failed { message },
     }
 }
 
@@ -742,7 +806,7 @@ pub(crate) fn load_users(state: &Path) -> Result<HashMap<String, String>, String
         .collect())
 }
 
-async fn tree(hub: &SharedHub, request: &Request, name: &str, path: &str) -> Reply {
+async fn tree(hub: &SharedHub, request: &Request, name: &str, known_head: u64) -> Reply {
     let user = {
         let mut locked = hub.lock().await;
         match auth(&mut locked, request) {
@@ -751,45 +815,100 @@ async fn tree(hub: &SharedHub, request: &Request, name: &str, path: &str) -> Rep
         }
     };
     let key = anchor_key(&user, name);
-    if let Err(message) = ensure_anchor(hub, &key, path, &user, false).await {
+    if let Err(message) = ensure_anchor(hub, &key, name, &user, false).await {
         return Reply::Failed { message };
     }
-    let mut locked = hub.lock().await;
-    if let Err(message) = auth(&mut locked, request) {
-        return Reply::Failed { message };
-    }
-    let Some(anchor) = locked.anchors.get_mut(&key) else {
-        return Reply::Failed {
-            message: "missing anchor".into(),
-        };
-    };
-    if anchor.id.is_empty() {
-        anchor.id = new_anchor_id();
-        let sync_root = locked.sync_root.clone();
-        if let Err(message) = save_anchors(&locked, &sync_root) {
+    let (head, id, lock, store) = {
+        let mut locked = hub.lock().await;
+        if let Err(message) = auth(&mut locked, request) {
             return Reply::Failed { message };
         }
-    }
-    let Some(anchor) = locked.anchors.get(&key) else {
-        return Reply::Failed {
-            message: "missing anchor".into(),
+        let Some(anchor) = locked.anchors.get_mut(&key) else {
+            return Reply::Failed {
+                message: "missing anchor".into(),
+            };
         };
+        if anchor.id.is_empty() {
+            anchor.id = new_anchor_id();
+            let sync_root = locked.sync_root.clone();
+            if let Err(message) = save_anchors(&locked, &sync_root) {
+                return Reply::Failed { message };
+            }
+        }
+        let Some(anchor) = locked.anchors.get(&key) else {
+            return Reply::Failed {
+                message: "missing anchor".into(),
+            };
+        };
+        (
+            anchor.generation,
+            anchor.id.clone(),
+            Arc::clone(&anchor.lock),
+            HubStore::new(locked.sync_root.clone(), locked.state_dir.clone()),
+        )
     };
-    let root = locked.sync_root.join(&key);
-    let scanned = sinkd_core::scan_with(&root, &Rules::load(&root, &[]));
-    let files = scanned
-        .files
-        .into_iter()
-        .map(|(path, meta)| TreeFile {
-            path,
-            size: meta.size,
-            mtime: meta.mtime,
-        })
-        .collect();
-    Reply::Tree {
-        head: anchor.generation,
-        id: anchor.id.clone(),
-        files,
+    let _guard = lock.lock().await;
+    let _ = store.drop_old_partials(&key);
+    match store.tree(&key, known_head, head, &id, "hub", &BootClock) {
+        Ok(sinkd_engine::TreeReply::Unchanged { head, id }) => Reply::Unchanged { head, id },
+        Ok(sinkd_engine::TreeReply::Busy) => Reply::Busy,
+        Ok(sinkd_engine::TreeReply::Tree {
+            head,
+            id,
+            now,
+            files,
+        }) => Reply::Tree {
+            head,
+            id,
+            now,
+            files: files
+                .into_iter()
+                .map(|file| TreeFile {
+                    path: file.path,
+                    entry: wire_entry(&file.entry),
+                    edit_ms: file.edit_ms,
+                    writer: file.writer,
+                })
+                .collect(),
+        },
+        Err(message) => Reply::Failed { message },
+    }
+}
+
+fn wire_entry(entry: &sinkd_engine::Entry) -> WireEntry {
+    WireEntry {
+        kind: match entry.kind {
+            sinkd_engine::Kind::File => 0,
+            sinkd_engine::Kind::Symlink => 1,
+            sinkd_engine::Kind::Dir => 2,
+        },
+        hash: entry.hash,
+        size: entry.size,
+        exec: entry.exec,
+        target: entry.target.clone(),
+    }
+}
+
+fn engine_entry(entry: &WireEntry) -> sinkd_engine::Entry {
+    sinkd_engine::Entry {
+        kind: match entry.kind {
+            1 => sinkd_engine::Kind::Symlink,
+            2 => sinkd_engine::Kind::Dir,
+            _ => sinkd_engine::Kind::File,
+        },
+        hash: entry.hash,
+        size: entry.size,
+        exec: entry.exec,
+        target: entry.target.clone(),
+    }
+}
+
+fn engine_change(change: &Change) -> PushChange {
+    PushChange {
+        path: change.path.clone(),
+        base: change.base,
+        new: change.new.as_ref().map(engine_entry),
+        age_ms: change.age_ms,
     }
 }
 
@@ -835,15 +954,17 @@ async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &st
             message: "missing anchor".into(),
         };
     };
+    let head = anchor.generation;
+    let lock = Arc::clone(&anchor.lock);
     let root = locked.sync_root.join(anchor_key);
+    drop(locked);
+    // Commit holds this lock while live files move, so a listing never sees half a push.
+    let _guard = lock.lock().await;
     let folder = root.join(&rel);
     let rules = Rules::load(&root, &[]);
     let mut entries = Vec::new();
     let Ok(read) = std::fs::read_dir(&folder) else {
-        return Reply::Listing {
-            head: anchor.generation,
-            entries,
-        };
+        return Reply::Listing { head, entries };
     };
     for item in read.flatten() {
         let Ok(kind) = item.file_type() else { continue };
@@ -874,10 +995,7 @@ async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &st
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Reply::Listing {
-        head: anchor.generation,
-        entries,
-    }
+    Reply::Listing { head, entries }
 }
 
 async fn get_grant(
@@ -914,7 +1032,7 @@ async fn get_grant(
         };
         Arc::clone(&anchor.lock)
     };
-    let guard = lock.lock_owned().await;
+    let _guard = lock.lock().await;
     let mut locked = hub.lock().await;
     let Some(anchor) = locked.anchors.get(anchor_key) else {
         return Reply::Failed {
@@ -963,9 +1081,11 @@ async fn get_grant(
                 delete: false,
                 update_only: false,
                 ignore: Vec::new(),
+                paths: Vec::new(),
+                changes: Vec::new(),
+                staging: false,
             },
             key: key_bytes,
-            guard,
         },
     );
     drop(locked);
@@ -994,32 +1114,47 @@ async fn handle_data(
     session: &zenoh::Session,
     server_id: &str,
 ) -> Result<(), String> {
-    let mut std_sock = sock.into_std().map_err(|e| e.to_string())?;
-    std_sock.set_nonblocking(false).map_err(|e| e.to_string())?;
-    let _ = std_sock.set_nodelay(true);
-    let _ = std_sock.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = std_sock.set_write_timeout(Some(Duration::from_secs(120)));
+    let mut sock = sock;
+    let _ = sock.set_nodelay(true);
     let mut token = [0u8; 16];
-    std::io::Read::read_exact(&mut std_sock, &mut token).map_err(|e| format!("token: {e}"))?;
-    let permit = hub
-        .lock()
+    timeout(Duration::from_secs(30), sock.read_exact(&mut token))
         .await
-        .permits
-        .remove(&token)
-        .ok_or_else(|| "unknown or expired token".to_string())?;
+        .map_err(|_| "token timed out".to_string())?
+        .map_err(|e| format!("token: {e}"))?;
+    let permit = {
+        let mut locked = hub.lock().await;
+        let staging = matches!(
+            locked.permits.get(&token).map(|permit| &permit.kind),
+            Some(JobKind::Reflect { staging: true, .. })
+        );
+        if staging {
+            locked
+                .permits
+                .get(&token)
+                .cloned()
+                .ok_or_else(|| "unknown or expired token".to_string())?
+        } else {
+            locked
+                .permits
+                .remove(&token)
+                .ok_or_else(|| "unknown or expired token".to_string())?
+        }
+    };
     let Permit {
         dir,
         anchor_key,
         client_id,
         kind,
         key,
-        guard,
     } = permit;
     let JobKind::Reflect {
         client_sends,
         delete,
         update_only,
         ignore,
+        paths,
+        changes: _,
+        staging,
     } = kind;
     log::debug!("{anchor_key}: transfer for {client_id}, client_sends={client_sends}");
     let side = if client_sends {
@@ -1031,9 +1166,34 @@ async fn handle_data(
         delete,
         update_only,
     };
-    let rules = Rules::load(&dir, &ignore);
+    let transfer_dir = if staging {
+        let stage = dir.join(".sinkd").join("stage");
+        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+        stage
+    } else {
+        dir.clone()
+    };
+    if staging && client_sends {
+        sinkd_reflect::seed_delta(&dir, &transfer_dir, &paths)?;
+    }
+    let rules = Rules::load(&transfer_dir, &ignore);
+    let std_sock = sock.into_std().map_err(|e| e.to_string())?;
+    std_sock.set_nonblocking(false).map_err(|e| e.to_string())?;
+    let _ = std_sock.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = std_sock.set_write_timeout(Some(Duration::from_secs(120)));
     let stats = tokio::task::spawn_blocking(move || {
-        sync_socket_keyed(&std_sock, side, &dir, opts, rules, None, None, key, true)
+        sinkd_reflect::sync_socket_paths(
+            &std_sock,
+            side,
+            &transfer_dir,
+            opts,
+            rules,
+            &paths,
+            None,
+            None,
+            key,
+            true,
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1043,39 +1203,44 @@ async fn handle_data(
         stats.bytes,
         stats.deleted
     );
-    if client_sends {
-        let (head, sync_root) = {
-            let mut locked = hub.lock().await;
-            let anchor = locked
-                .anchors
-                .get_mut(&anchor_key)
-                .ok_or("missing anchor")?;
-            anchor.generation = anchor.generation.saturating_add(1);
-            (anchor.generation, locked.sync_root.clone())
-        };
-        save_anchors(&*hub.lock().await, &sync_root)?;
-        let event = HeadEvent {
-            anchor_key: anchor_key.clone(),
-            head,
-            writer: client_id.clone(),
-        };
-        session
-            .put(event_key(server_id, &anchor_key), encode(&event)?)
+    let _ = (session, server_id);
+    Ok(())
+}
+
+async fn publish_commit(
+    hub: &SharedHub,
+    session: &zenoh::Session,
+    server_id: &str,
+    request: &Request,
+    token: [u8; 16],
+    head: u64,
+) {
+    let Some(anchor_key) = hub.lock().await.committed.remove(&token) else {
+        return;
+    };
+    let event = HeadEvent {
+        anchor_key: anchor_key.clone(),
+        head,
+        writer: request.client_id.clone(),
+    };
+    if let Ok(bytes) = encode(&event) {
+        if let Err(e) = session
+            .put(event_key(server_id, &anchor_key), bytes)
             .await
-            .map_err(|e| e.to_string())?;
-        let mut locked = hub.lock().await;
-        locked.events.push_back(Recent {
-            anchor_key: anchor_key.clone(),
-            head,
-            writer: client_id,
-            at: unix_now(),
-        });
-        while locked.events.len() > 20 {
-            locked.events.pop_front();
+        {
+            log::warn!("event publish {anchor_key}: {e}");
         }
     }
-    drop(guard);
-    Ok(())
+    let mut locked = hub.lock().await;
+    locked.events.push_back(Recent {
+        anchor_key,
+        head,
+        writer: request.client_id.clone(),
+        at: unix_now(),
+    });
+    while locked.events.len() > 20 {
+        locked.events.pop_front();
+    }
 }
 
 async fn set_watch(
@@ -1093,6 +1258,28 @@ async fn set_watch(
         .iter()
         .map(|anchor| anchor_key(&user, &anchor.name))
         .collect();
+    for anchor in anchors {
+        let key = anchor_key(&user, &anchor.name);
+        let path = if anchor.path.is_empty() {
+            anchor.name.clone()
+        } else {
+            anchor.path.clone()
+        };
+        locked
+            .anchors
+            .entry(key)
+            .and_modify(|existing| {
+                existing.path.clone_from(&path);
+            })
+            .or_insert_with(|| Anchor {
+                generation: 0,
+                path,
+                user: user.clone(),
+                share: false,
+                id: new_anchor_id(),
+                lock: Arc::new(Mutex::new(())),
+            });
+    }
     locked.watches.insert(
         request.client_id.clone(),
         DeviceWatch {
@@ -1102,6 +1289,10 @@ async fn set_watch(
     );
     let _ = sinkd_core::remember_device_host(&locked.state_dir, &request.client_id, host);
     if let Err(message) = save_watches(&locked) {
+        return Reply::Failed { message };
+    }
+    let sync_root = locked.sync_root.clone();
+    if let Err(message) = save_anchors(&locked, &sync_root) {
         return Reply::Failed { message };
     }
     Reply::Ok
@@ -1202,7 +1393,7 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
     }
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let store: AnchorStore = toml::from_str(&text).map_err(|e| e.to_string())?;
-    if store.format != 1 {
+    if store.format != 2 {
         return Err("hub data has no format version; this release needs a fresh sync root".into());
     }
     Ok(store
@@ -1226,7 +1417,7 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
 
 fn save_anchors(hub: &Hub, sync_root: &Path) -> Result<(), String> {
     let store = AnchorStore {
-        format: 1,
+        format: 2,
         anchors: hub
             .anchors
             .iter()
@@ -1323,6 +1514,7 @@ mod watch_test {
         Hub {
             anchors: HashMap::new(),
             permits: HashMap::new(),
+            committed: HashMap::new(),
             peers: HashMap::new(),
             users: HashMap::new(),
             sync_root: root.to_path_buf(),
