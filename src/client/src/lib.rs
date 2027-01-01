@@ -126,6 +126,7 @@ pub async fn pair(state: &Path, host: &str, port: u16, code: Option<String>) -> 
             code_file: None,
             reserved: None,
         },
+        None,
     )
     .await
     .map(|_| ())
@@ -136,6 +137,7 @@ pub async fn pair_with(
     host: &str,
     port: u16,
     req: PairRequest,
+    config: Option<&Path>,
 ) -> Result<String, String> {
     let user = req
         .user
@@ -211,7 +213,7 @@ pub async fn pair_with(
     )?;
     sinkd_core::atomic_write(&state.join("user"), format!("{}\n", user.trim()).as_bytes())?;
     save_client_bundle(state, server_id.trim(), host, &ca, &cert, &key, &secret)?;
-    ensure_default_anchor(None)?;
+    ensure_default_anchor(config)?;
     log::info!("paired with {host} ({})", server_id.trim());
     Ok(code)
 }

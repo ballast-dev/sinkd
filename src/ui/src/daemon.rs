@@ -159,6 +159,7 @@ pub fn pair_host(
             code_file: local.then(|| state_dir("sinkd-srv").join("pair_code")),
             reserved: None,
         },
+        None,
     ))
 }
 

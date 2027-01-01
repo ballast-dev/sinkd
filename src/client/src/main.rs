@@ -123,6 +123,7 @@ fn main() -> ExitCode {
                             code_file: None,
                             reserved: None,
                         },
+                        cli.config.as_deref(),
                     ))
                     .map(|_| ())
                     .map_err(|error| {
