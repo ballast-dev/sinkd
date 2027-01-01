@@ -49,7 +49,7 @@ jobs:
         run: just test bins "$(uname -m)-unknown-linux-musl"
 
       - name: Test ui
-        run: just test ui "$(uname -m)-unknown-linux-musl"
+        run: just test ui
 
       - name: Build ${{ matrix.package_type }} package
         run: just pkg build ${{ matrix.package_type }}

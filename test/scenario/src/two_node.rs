@@ -290,14 +290,19 @@ struct Client {
     args: Vec<String>,
     cli: PathBuf,
     home: PathBuf,
+    xdg_config: PathBuf,
     child: Option<Stop>,
 }
 
 impl Client {
-    fn env(&self) -> [(&str, &str); 2] {
+    fn env(&self) -> [(&str, &str); 3] {
         [
             ("HOME", self.home.to_str().expect("home path")),
             ("USER", "tony"),
+            (
+                "XDG_CONFIG_HOME",
+                self.xdg_config.to_str().expect("xdg config path"),
+            ),
         ]
     }
 }
@@ -402,6 +407,7 @@ impl Hub {
 
     fn client_with(&self, name: &str, anchor: &Path, ignore: &[&str], encryption: bool) -> Client {
         let home = self.dir(&format!("{name}-home"));
+        let xdg_config = home.join(".config");
         let state = self.dir(&format!("{name}-state"));
         let run = self.dir(&format!("{name}-run"));
         let cfg = self.root.path().join(format!("{name}.toml"));
@@ -427,6 +433,8 @@ impl Hub {
             fs::read_to_string(self.root.path().join("srv-state/fingerprint")).unwrap_or_default();
         let status = Command::new(&self.cli)
             .args([
+                "--config",
+                &cfg.to_string_lossy(),
                 "--state-dir",
                 &state.to_string_lossy(),
                 "pair",
@@ -440,6 +448,7 @@ impl Hub {
             ])
             .args(["--pair-port", &self.pair.to_string()])
             .env("HOME", &home_s)
+            .env("XDG_CONFIG_HOME", &xdg_config)
             .env("USER", "tony")
             .env("SINKD_PASSWORD", "password1")
             .stdout(Stdio::from(out.try_clone().unwrap()))
@@ -465,6 +474,7 @@ impl Hub {
             ],
             cli: self.cli.clone(),
             home,
+            xdg_config,
             child: None,
         }
     }
