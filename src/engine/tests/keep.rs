@@ -7,7 +7,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 
 use sinkd_engine::{index_path, CommitJournal, CommitOp};
-use world::{mode, read, write, World, KEY};
+use world::{as_root, mode, read, write, World, KEY};
 
 /// Two files agreed on both sides.
 fn synced() -> World {
@@ -22,6 +22,9 @@ fn synced() -> World {
 
 #[test]
 fn unreadable_folder_is_kept_and_the_rest_syncs() {
+    if as_root() {
+        return;
+    }
     let mut world = synced();
     write(world.here("new.txt"), "new");
     mode(&world.here("d"), 0o000);
@@ -34,6 +37,9 @@ fn unreadable_folder_is_kept_and_the_rest_syncs() {
 
 #[test]
 fn unreadable_file_is_not_replaced() {
+    if as_root() {
+        return;
+    }
     let mut world = synced();
     write(world.hub("b.txt"), "newer on the hub");
     world.head += 1;
@@ -47,6 +53,9 @@ fn unreadable_file_is_not_replaced() {
 
 #[test]
 fn unreadable_hub_folder_deletes_nothing_here() {
+    if as_root() {
+        return;
+    }
     let mut world = synced();
     mode(&world.hub("d"), 0o000);
     world.head += 1;
@@ -57,6 +66,9 @@ fn unreadable_hub_folder_deletes_nothing_here() {
 
 #[test]
 fn new_unreadable_hub_file_fails_the_tree() {
+    if as_root() {
+        return;
+    }
     let mut world = synced();
     write(world.hub("odd.txt"), "x");
     mode(&world.hub("odd.txt"), 0o000);
@@ -68,6 +80,9 @@ fn new_unreadable_hub_file_fails_the_tree() {
 
 #[test]
 fn unreadable_ignore_file_freezes_its_folder() {
+    if as_root() {
+        return;
+    }
     let mut world = synced();
     write(world.here("d/.gitignore"), "a.txt\n");
     mode(&world.here("d/.gitignore"), 0o000);
@@ -98,6 +113,9 @@ fn missing_hub_folder_deletes_nothing_here() {
 
 #[test]
 fn unusable_index_fails_the_pass() {
+    if as_root() {
+        return;
+    }
     let mut world = synced();
     let index = index_path(&world.state, KEY);
     fs::write(&index, [0xff; 16]).unwrap();

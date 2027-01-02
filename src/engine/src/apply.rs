@@ -390,6 +390,10 @@ mod tests {
     #[test]
     fn a_displaced_file_that_cannot_be_read_is_not_thrown_away() {
         use std::os::unix::fs::PermissionsExt;
+        // Root reads through any mode.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("a.txt"), b"live").unwrap();
         let displaced = tmp.path().join("displaced");

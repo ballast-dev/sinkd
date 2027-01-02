@@ -144,6 +144,11 @@ pub fn write(path: PathBuf, body: &str) {
     fs::write(path, body).unwrap();
 }
 
+/// Root reads through any mode, so a test that needs a refusal cannot run as root.
+pub fn as_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 pub fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
