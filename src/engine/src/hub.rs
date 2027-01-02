@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::apply::{cleanup_staging, materialize, stage_dir, Staging};
+use crate::apply::{cleanup_staging, materialize, rename_exchange, stage_dir, Staging};
 use crate::clock::{wall_ms_now, Clock};
 use crate::entry::{entry_from_path, Entry};
 use crate::index::{index_path, scan, Index};
@@ -251,35 +251,16 @@ impl HubStore {
 
     fn finish_commit(&self, journal: &CommitJournal) -> Result<(), String> {
         let root = self.folder(&journal.anchor_key);
-        let staging = stage_dir(&root);
-        for op in &journal.ops {
-            safe_rel(&op.path)?;
-            let live = root.join(&op.path);
-            if op.delete {
-                if live.is_dir() {
-                    let _ = fs::remove_dir(&live);
-                } else {
-                    let _ = fs::remove_file(&live);
-                }
-                continue;
-            }
-            let staged = staging.join(&op.path);
-            if staged.symlink_metadata().is_err() {
-                continue;
-            }
-            if let Some(parent) = live.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            if live.symlink_metadata().is_ok() {
-                if live.is_dir() && !live.is_symlink() {
-                    let _ = fs::remove_dir_all(&live);
-                } else {
-                    let _ = fs::remove_file(&live);
-                }
-            }
-            flush(&staged)?;
-            fs::rename(&staged, &live).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let next = publish_dir(&self.sync_root, &journal.anchor_key);
+        if next.exists() {
+            fs::remove_dir_all(&next).map_err(|e| e.to_string())?;
         }
+        snapshot_tree(&root, &next)?;
+        apply_ops(&next, journal)?;
+        cleanup_staging(&next).map_err(|e| e.to_string())?;
+        rename_exchange(&next, &root).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&next).map_err(|e| e.to_string())?;
         cleanup_staging(&root).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -340,6 +321,73 @@ fn flush(path: &Path) -> Result<(), String> {
         fs::File::open(path)
             .and_then(|file| file.sync_all())
             .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn publish_dir(sync_root: &Path, anchor_key: &str) -> PathBuf {
+    sync_root.join(".sinkd").join("publish").join(anchor_key)
+}
+
+fn apply_ops(root: &Path, journal: &CommitJournal) -> Result<(), String> {
+    let staging = stage_dir(root);
+    for op in &journal.ops {
+        safe_rel(&op.path)?;
+        let live = root.join(&op.path);
+        if op.delete {
+            if live.is_dir() {
+                let _ = fs::remove_dir(&live);
+            } else {
+                let _ = fs::remove_file(&live);
+            }
+            continue;
+        }
+        let staged = staging.join(&op.path);
+        if staged.symlink_metadata().is_err() {
+            continue;
+        }
+        if let Some(parent) = live.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if live.symlink_metadata().is_ok() {
+            if live.is_dir() && !live.is_symlink() {
+                let _ = fs::remove_dir_all(&live);
+            } else {
+                let _ = fs::remove_file(&live);
+            }
+        }
+        flush(&staged)?;
+        fs::rename(&staged, &live).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn snapshot_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            snapshot_tree(&src, &dst)?;
+        } else if meta.file_type().is_symlink() {
+            let target = fs::read_link(&src).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &dst).map_err(|e| e.to_string())?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+            }
+        } else if fs::hard_link(&src, &dst).is_err() {
+            fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

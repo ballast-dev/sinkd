@@ -309,6 +309,37 @@ fn agreed_index(
             next.files.insert(path.clone(), old.clone());
         }
     }
+    // A local delete after the scan must stay agreed with the hub. Dropping
+    // the path here makes the next pass pull the hub copy back.
+    for (path, old) in &previous.files {
+        if next.files.contains_key(path) {
+            continue;
+        }
+        if hub_after
+            .get(path)
+            .is_some_and(|entry| entry.same_content(&old.entry))
+        {
+            next.files.insert(path.clone(), old.clone());
+        }
+    }
+    // A push can land and then disappear before the rescan. Keep that
+    // agreement so the next pass deletes the hub copy. A pull that is
+    // not on disk stays unagreed, so a missing file is pulled again
+    // instead of being treated as a local delete.
+    for path in pushes {
+        if next.files.contains_key(path) {
+            continue;
+        }
+        let Some(item) = scanned.files.get(path) else {
+            continue;
+        };
+        if hub_after
+            .get(path)
+            .is_some_and(|entry| entry.same_content(&item.entry))
+        {
+            next.files.insert(path.clone(), item.clone());
+        }
+    }
     next
 }
 
@@ -387,4 +418,87 @@ fn hex8(hash: &[u8; 32]) -> String {
         let _ = write!(out, "{byte:02x}");
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::hash_bytes;
+    use crate::index::{Indexed, StatKey};
+    use crate::plan::{decide, Action};
+
+    fn file(body: &str) -> Entry {
+        Entry::file(hash_bytes(body.as_bytes()), body.len() as u64, false)
+    }
+
+    fn indexed(body: &str) -> Indexed {
+        Indexed {
+            entry: file(body),
+            stat: StatKey {
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                inode: 0,
+            },
+            rehash: true,
+            mtime_ms: 0,
+            ctime_ms: 0,
+            edit_ms: 0,
+        }
+    }
+
+    #[test]
+    fn deleted_agreed_file_stays_in_the_index() {
+        let mut previous = Index::default();
+        previous
+            .files
+            .insert("tracked.txt".into(), indexed("v1\n"));
+        let after = Index::default();
+        let mut hub = BTreeMap::new();
+        hub.insert("tracked.txt".into(), file("v1\n"));
+        let next = agreed_index(&previous, &after, &hub, &previous, &[], &[]);
+        assert!(next.files.contains_key("tracked.txt"));
+        assert_eq!(
+            decide(
+                next.entries().get("tracked.txt"),
+                None,
+                hub.get("tracked.txt"),
+                1,
+                1
+            ),
+            Action::DeleteHub
+        );
+    }
+
+    #[test]
+    fn push_then_local_delete_is_still_agreed() {
+        let mut scanned = Index::default();
+        scanned
+            .files
+            .insert("tracked.txt".into(), indexed("t\n"));
+        let after = Index::default();
+        let previous = Index::default();
+        let hub = BTreeMap::new();
+        let next = agreed_index(
+            &previous,
+            &after,
+            &hub,
+            &scanned,
+            &[],
+            &["tracked.txt".into()],
+        );
+        assert!(next.files.contains_key("tracked.txt"));
+        let mut hub_after = BTreeMap::new();
+        hub_after.insert("tracked.txt".to_string(), file("t\n"));
+        assert_eq!(
+            decide(
+                next.entries().get("tracked.txt"),
+                None,
+                hub_after.get("tracked.txt"),
+                1,
+                1
+            ),
+            Action::DeleteHub
+        );
+    }
 }

@@ -31,4 +31,4 @@ arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 curl -o /usr/local/bin/bump "https://github.com/krakjn/bump/releases/download/v9.3.1/bump-linux-${arch}"
 chmod 755 /usr/local/bin/bump
 
-curl https://reflect.ballast.dev/install.sh | REFLECT_VERSION=0.5.0 sh
+curl https://reflect.ballast.dev/install.sh | sh

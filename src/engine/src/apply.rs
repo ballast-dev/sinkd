@@ -355,7 +355,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+pub(crate) fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
     renameat_flags(a, b, exchange_flag())
 }
 
