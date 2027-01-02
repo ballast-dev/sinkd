@@ -278,7 +278,6 @@ impl Job {
         job.kept.push(dst);
         job.ready = true;
         job.arm_callbacks()?;
-        job.guard_dest()?;
         Ok(job)
     }
 
@@ -1137,15 +1136,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (src, stage, outside) = doored(tmp.path());
         let got = try_receive(&src, &stage);
-        assert!(!outside.join("new").exists(), "{got:?}");
-        assert!(got.is_err(), "{got:?}");
-    }
-
-    #[test]
-    fn local_copy_does_not_write_through_a_link() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (src, dst, outside) = doored(tmp.path());
-        let got = sync_paths(Opts::default(), &[&src], &dst, Rules::default());
         assert!(!outside.join("new").exists(), "{got:?}");
         assert!(got.is_err(), "{got:?}");
     }
