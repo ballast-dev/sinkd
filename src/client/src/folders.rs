@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use sinkd_core::{client_config_path, expand, load_client_draft, save_client_draft, AnchorDraft};
+use sinkd_core::{
+    client_config_path, expand, load_client_draft, printable, save_client_draft, AnchorDraft,
+};
 
 use crate::hub::HubClient;
 
@@ -14,7 +16,7 @@ pub fn list_folders(config: Option<&Path>, state: &Path) -> Result<(), String> {
         println!("  (none)");
     }
     for anchor in &draft.anchors {
-        println!("  {}", anchor.path);
+        println!("  {}", printable(&anchor.path));
     }
     let conflicts = count_conflicts();
     if conflicts > 0 {
@@ -28,10 +30,10 @@ pub fn list_folders(config: Option<&Path>, state: &Path) -> Result<(), String> {
                 println!("  (none)");
             }
             for anchor in anchors {
-                println!("  {}", anchor.path);
+                println!("  {}", printable(&anchor.path));
             }
         }
-        Err(error) => println!("hub: {error}"),
+        Err(error) => println!("hub: {}", printable(&error)),
     }
     Ok(())
 }
@@ -61,7 +63,10 @@ pub fn add_folder(
         .read_dir()
         .is_ok_and(|mut dir| dir.next().is_some())
     {
-        eprintln!("{typed} already has files; sinkd will merge and save conflicts in ~/sinkd/_conflicts_/");
+        eprintln!(
+            "{} already has files; sinkd will merge and save conflicts in ~/sinkd/_conflicts_/",
+            printable(&typed)
+        );
     }
     let ignore = if typed == "~/sinkd" {
         vec!["/_conflicts_/".into()]
@@ -75,7 +80,7 @@ pub fn add_folder(
     save_client_draft(&path, &draft)?;
     let _ = state;
     reload_if_running(runtime);
-    println!("syncing {typed}");
+    println!("syncing {}", printable(&typed));
     Ok(())
 }
 
@@ -103,7 +108,7 @@ pub fn remove_folder(
         result
     })?;
     reload_if_running(runtime);
-    println!("stopped {typed}");
+    println!("stopped {}", printable(&typed));
     Ok(())
 }
 

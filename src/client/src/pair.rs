@@ -250,7 +250,11 @@ fn confirm_switch(state: &Path, user: &str, allowed: bool) -> Result<(), String>
     if allowed || std::env::var_os("SINKD_PAIR_YES").is_some() {
         return Ok(());
     }
-    eprintln!("this login is paired as {previous}; pairing as {user} will sync its folders to that account");
+    eprintln!(
+        "this login is paired as {}; pairing as {} will sync its folders to that account",
+        sinkd_core::printable(previous),
+        sinkd_core::printable(user)
+    );
     eprint!("continue? [y/N] ");
     let answer = read_line()?;
     if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {

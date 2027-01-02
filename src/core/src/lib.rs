@@ -38,6 +38,25 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// `text` with control characters written out, so a name cannot drive a
+/// terminal or start a log line. The `\uXXXX` form keeps JSON valid.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() && c != '\t' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct Watch {
     pub path: PathBuf,

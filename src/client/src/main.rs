@@ -80,7 +80,19 @@ async fn pause_for_pair(err: &str) -> bool {
 }
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format(|buf, record| {
+            use std::io::Write as _;
+            let time = buf.timestamp();
+            let text = sinkd_core::printable(&record.args().to_string());
+            writeln!(
+                buf,
+                "[{time} {:<5} {}] {text}",
+                record.level(),
+                record.target()
+            )
+        })
+        .init();
     let cli = Cli::parse();
     let runtime = cli.runtime_dir.clone().unwrap_or_else(runtime_dir);
     let state = cli.state_dir.clone().unwrap_or_else(|| state_dir("sinkd"));
@@ -141,7 +153,8 @@ fn main() -> ExitCode {
         Some(Cmd::Reload) => reload_running(&runtime),
         Some(Cmd::Pause) => pause_running(&runtime),
         Some(Cmd::Resume) => resume_running(&runtime),
-        Some(Cmd::Status) => status_running(&runtime).map(|text| println!("{text}")),
+        Some(Cmd::Status) => status_running(&runtime)
+            .map(|text| println!("{}", sinkd_core::printable(text.trim_end()))),
         None => {
             let anchors: Vec<_> = cli
                 .anchor
@@ -182,7 +195,8 @@ fn main() -> ExitCode {
         }
     };
     if let Err(e) = result {
-        eprintln!("sinkd: {e}");
+        let lines: Vec<_> = e.lines().map(sinkd_core::printable).collect();
+        eprintln!("sinkd: {}", lines.join("\n"));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

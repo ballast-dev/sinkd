@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sinkd_core::{
     admit_user, anchor_key, atomic_write, ensure_server_identity, fingerprint_sha256, issue_client,
-    issue_device, load_peers, open_session, random_bytes, secrets_eq, serve, socket_path, Role,
+    issue_device, load_peers, open_session, printable, random_bytes, secrets_eq, serve, socket_path, Role,
     Root, Rules, ServerSettings,
 };
 use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange};
@@ -396,7 +396,7 @@ async fn handle_pair(
             u32::from_be_bytes(random_bytes::<4>()?) % 1_000_000
         ),
     };
-    eprintln!("pair code {code} for user {}", user.trim());
+    eprintln!("pair code {code} for user {}", printable(user.trim()));
     sd_status(&format!("pair code {code}"));
     let _ = sinkd_core::write_pair_code(state, &code);
     let _clear = ClearStatus;
