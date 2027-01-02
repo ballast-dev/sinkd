@@ -37,6 +37,9 @@ pub struct SilentProbe;
 
 impl Probe for SilentProbe {}
 
+/// The hub's answer while it is still working. Not a failure: ask again.
+pub const HUB_BUSY: &str = "hub busy";
+
 /// Byte movement and hub RPCs. Production uses Zenoh and reflect; the simulator copies files.
 pub trait Link {
     fn tree(&mut self, name: &str, known_head: u64) -> Result<TreeReply, String>;

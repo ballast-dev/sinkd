@@ -13,7 +13,7 @@ use sinkd_core::{
     anchor_key, clean_typed, expand, hostname, load_client_bundle, load_client, open_session, serve, socket_path,
     user_name, ClientOverrides, Role, Watch,
 };
-use sinkd_engine::{index_path, BootClock, ClientPass};
+use sinkd_engine::{index_path, BootClock, ClientPass, HUB_BUSY};
 use sinkd_proto::{decode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, WatchAnchor, VERSION};
 use tokio::sync::watch;
 
@@ -440,7 +440,11 @@ pub(crate) async fn folder_worker(
                 }
             }
             Err(e) => {
-                log::warn!("{}: {e}", watch.path.display());
+                if e == HUB_BUSY {
+                    log::info!("{}: waiting, {e}", watch.path.display());
+                } else {
+                    log::warn!("{}: {e}", watch.path.display());
+                }
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 delay = (delay.saturating_mul(2)).min(30);
                 retry = true;
@@ -530,6 +534,8 @@ pub(crate) async fn sync_anchor(
     match &result {
         // The pass synced the rest, so this is shown without retrying.
         Ok(unreadable) => live.passed(&key, unreadable.as_deref()),
+        // Still waiting on the hub, so the row keeps its stage.
+        Err(error) if error == HUB_BUSY => {}
         Err(error) => live.passed(&key, Some(error)),
     }
     result.map(drop)

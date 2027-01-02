@@ -623,7 +623,7 @@ impl Client {
     }
 
     /// The anchor rows of `sinkd status`, once the client answers.
-    fn anchors(&self) -> Option<Vec<serde_json::Value>> {
+    pub fn anchors(&self) -> Option<Vec<serde_json::Value>> {
         self.status()?["anchors"]
             .as_array()
             .filter(|rows| !rows.is_empty())

@@ -16,7 +16,7 @@ use crate::index::{changed, index_path, scan, Index, ScanReport};
 use crate::journal::{journal_path, EditJournal};
 use crate::path::safe_rel;
 use crate::plan::{plan, Action};
-use crate::{CommitReply, Link, Probe, PushChange, TreeReply};
+use crate::{CommitReply, Link, Probe, PushChange, TreeReply, HUB_BUSY};
 
 pub struct ClientPass<'a> {
     pub root: PathBuf,
@@ -105,7 +105,7 @@ impl ClientPass<'_> {
             tree = link.tree(&self.name, 0)?;
         }
         let (_head, hub_files, hub_ages, hub_id) = match tree {
-            TreeReply::Busy => return Err("hub busy".into()),
+            TreeReply::Busy => return Err(HUB_BUSY.into()),
             TreeReply::Unchanged { .. } => return Err("hub tree missing".into()),
             TreeReply::Tree {
                 head,

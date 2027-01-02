@@ -13,7 +13,7 @@ use sinkd_core::{
     issue_device, load_peers, open_session, printable, random_bytes, secrets_eq, serve, socket_path, Role,
     Root, Rules, ServerSettings,
 };
-use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange};
+use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange, HUB_BUSY};
 use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, Change, EntryInfo, HeadEvent,
     Reply, Request, TreeFile, WatchAnchor, WireEntry, MAX_ENTRIES, MAX_REQUEST, VERSION,
@@ -25,6 +25,10 @@ use tokio::time::timeout;
 
 /// Control requests answered at once.
 const MAX_REQUESTS: usize = 64;
+
+/// How long a tree request waits for a folder scan. Under the client's own
+/// request timeout, so the client hears that the hub is still busy.
+const TREE_WAIT: Duration = Duration::from_secs(20);
 
 /// File byte connections open at once, with or without a token yet.
 const MAX_TRANSFERS: usize = 64;
@@ -516,7 +520,7 @@ async fn admit(
 ) -> Reply {
     let Ok(_slot) = slots.try_acquire() else {
         return Reply::Failed {
-            message: "hub busy".into(),
+            message: HUB_BUSY.into(),
         };
     };
     answer(hub, data_port, payload).await
@@ -941,9 +945,22 @@ async fn tree(hub: &SharedHub, request: &Request, name: &str, known_head: u64) -
             HubStore::new(locked.sync_root.clone(), locked.state_dir.clone()),
         )
     };
-    let _guard = lock.lock().await;
-    let _ = store.drop_old_partials(&key);
-    match store.tree(&key, known_head, head, &id, "hub", &BootClock) {
+    let started = tokio::time::Instant::now();
+    let Ok(guard) = timeout(TREE_WAIT, lock.lock_owned()).await else {
+        return Reply::Busy;
+    };
+    // The first scan of a large folder hashes all of it. It carries on past the
+    // wait, and the next request finds the hashes in the index.
+    let scan = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let _ = store.drop_old_partials(&key);
+        store.tree(&key, known_head, head, &id, "hub", &BootClock)
+    });
+    let left = TREE_WAIT.saturating_sub(started.elapsed());
+    let Ok(done) = timeout(left, scan).await else {
+        return Reply::Busy;
+    };
+    match done.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(sinkd_engine::TreeReply::Unchanged { head, id }) => Reply::Unchanged { head, id },
         Ok(sinkd_engine::TreeReply::Busy) => Reply::Busy,
         Ok(sinkd_engine::TreeReply::Tree {
@@ -1984,6 +2001,23 @@ mod name_test {
         let reply = ask(&hub, commit).await;
         assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
         assert!(std::fs::symlink_metadata(tmp.path().join("sync/tony/notes/inner")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tree_of_a_slow_scan_is_answered_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let hold = tmp.path().join("state/scan-hold");
+        std::fs::write(&hold, "tony/notes 25000\n").unwrap();
+        let tree = || Body::Tree {
+            name: "notes".into(),
+            known_head: 0,
+        };
+        let reply = ask(&hub, tree()).await;
+        assert!(matches!(reply, Reply::Busy), "{reply:?}");
+        std::fs::remove_file(&hold).unwrap();
+        let reply = ask(&hub, tree()).await;
+        assert!(matches!(reply, Reply::Tree { .. }), "{reply:?}");
     }
 
     #[tokio::test]
