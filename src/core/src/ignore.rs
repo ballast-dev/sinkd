@@ -1,9 +1,10 @@
 //! Last-match ignore lines. `.gitignore` files first, then the anchor list.
 //! A later `!` puts a child back, even when a parent directory was excluded.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
+
+use crate::rootfs::Root;
 
 #[derive(Debug, Clone)]
 struct Pat {
@@ -25,7 +26,9 @@ impl Rules {
     pub fn load(root: &Path, extra: &[String]) -> Self {
         let mut pats = Vec::new();
         let mut unreadable = Vec::new();
-        collect(root, root, &mut pats, &mut unreadable);
+        if let Ok(top) = Root::open(root) {
+            collect(&top, "", &mut pats, &mut unreadable);
+        }
         for line in extra {
             if let Some(pat) = parse_line(line, "") {
                 pats.push(pat);
@@ -69,50 +72,43 @@ impl Rules {
     }
 }
 
-fn collect(
-    root: &Path,
-    dir: &Path,
-    pats: &mut Vec<Pat>,
-    unreadable: &mut Vec<(String, String)>,
-) {
-    let base = dir
-        .strip_prefix(root)
-        .unwrap_or(Path::new(""))
-        .to_string_lossy()
-        .replace('\\', "/");
-    match fs::read(dir.join(".gitignore")) {
+fn collect(dir: &Root, base: &str, pats: &mut Vec<Pat>, unreadable: &mut Vec<(String, String)>) {
+    // A `.gitignore` that is a link is not followed, which is also what git does.
+    let text = dir.metadata(".gitignore").and_then(|meta| {
+        let mut bytes = Vec::new();
+        if meta.is_file() {
+            dir.open_file(".gitignore")?.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    });
+    match text {
         Ok(bytes) => {
             for line in String::from_utf8_lossy(&bytes).lines() {
-                if let Some(pat) = parse_line(line, &base) {
+                if let Some(pat) = parse_line(line, base) {
                     pats.push(pat);
                 }
             }
         }
         // `NotADirectory`: `dir` itself is gone or was replaced.
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
-            ) => {}
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
         // A folder that cannot be listed is reported by the scan itself.
-        Err(err) if dir.read_dir().is_ok() => unreadable.push((base.clone(), err.to_string())),
+        Err(err) if dir.list("").is_ok() => unreadable.push((base.to_string(), err.to_string())),
         Err(_) => {}
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut kids = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
+    for name in dir.list("").unwrap_or_default() {
+        if name == ".git" {
+            continue;
+        }
+        let Ok(kid) = dir.dir(&name) else {
             continue;
         };
-        if kind.is_dir() && entry.file_name() != ".git" {
-            kids.push(entry.path());
-        }
-    }
-    kids.sort();
-    for kid in kids {
-        collect(root, &kid, pats, unreadable);
+        let name = name.to_string_lossy().replace('\\', "/");
+        let kid_base = if base.is_empty() {
+            name
+        } else {
+            format!("{base}/{name}")
+        };
+        collect(&kid, &kid_base, pats, unreadable);
     }
 }
 
@@ -247,6 +243,8 @@ fn glob_seg(pat: &str, seg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn rules(lines: &[&str]) -> Rules {

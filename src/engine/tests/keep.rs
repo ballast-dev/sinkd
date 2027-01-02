@@ -1,131 +1,13 @@
 //! A path that cannot be read or found is kept as it is on both sides.
 
+mod world;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 
-use sinkd_engine::{
-    index_path, ClientPass, CommitJournal, CommitOp, CommitReply, FrozenClock, HubStore, Kind,
-    Link, PushChange, PushNeed, SilentProbe, TreeReply,
-};
-
-const KEY: &str = "tony/sync";
-
-struct World {
-    _tmp: tempfile::TempDir,
-    store: HubStore,
-    head: u64,
-    client: PathBuf,
-    state: PathBuf,
-    pending: Vec<PushChange>,
-}
-
-impl World {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let client = tmp.path().join("client");
-        fs::create_dir_all(&client).unwrap();
-        Self {
-            store: HubStore::new(tmp.path().join("hub"), tmp.path().join("hub-state")),
-            head: 0,
-            state: tmp.path().join("client-state"),
-            client,
-            pending: Vec::new(),
-            _tmp: tmp,
-        }
-    }
-
-    fn pass(&mut self) -> Result<(), String> {
-        let clock = FrozenClock {
-            boot_id: "b".into(),
-            boot_ms: 1_000,
-            wall_ms: 10_000,
-        };
-        let pass = ClientPass {
-            root: self.client.clone(),
-            state: self.state.clone(),
-            anchor_key: KEY.into(),
-            name: "sync".into(),
-            rules: sinkd_core::Rules::load(&self.client, &[]),
-            conflicts: self.state.join("conflicts"),
-            host: "test".into(),
-            clock: &clock,
-            hub_id_path: self.state.join("hub-id"),
-        };
-        pass.run(self, &mut SilentProbe, 0, &mut Vec::new())
-            .map(|_| ())
-    }
-
-    fn hub(&self, rel: &str) -> PathBuf {
-        self.store.folder(KEY).join(rel)
-    }
-
-    fn here(&self, rel: &str) -> PathBuf {
-        self.client.join(rel)
-    }
-}
-
-impl Link for World {
-    fn tree(&mut self, _name: &str, known_head: u64) -> Result<TreeReply, String> {
-        let clock = FrozenClock {
-            boot_id: "b".into(),
-            boot_ms: 1_000,
-            wall_ms: 10_000,
-        };
-        self.store
-            .tree(KEY, known_head, self.head, "hub", "hub", &clock)
-    }
-
-    fn pull(&mut self, _name: &str, paths: &[String], dest: &Path) -> Result<(), String> {
-        for path in paths {
-            let to = dest.join(path);
-            fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
-            fs::copy(self.hub(path), to).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, _name: &str, changes: &[PushChange], src: &Path) -> Result<PushNeed, String> {
-        let need = self.store.needed(KEY, changes);
-        for change in changes {
-            let Some(entry) = &change.new else { continue };
-            if need.contains(&change.path) {
-                let bytes = (entry.kind == Kind::File)
-                    .then(|| fs::read(src.join(&change.path)).unwrap());
-                self.store
-                    .stage_bytes(KEY, &change.path, entry, bytes.as_deref())?;
-            }
-        }
-        self.pending = changes.to_vec();
-        Ok(PushNeed {
-            token: [0; 16],
-            need,
-        })
-    }
-
-    fn commit(&mut self, _token: [u8; 16], _paths: &[String]) -> Result<CommitReply, String> {
-        let reply = self.store.commit(KEY, self.head, "client", &self.pending)?;
-        if let CommitReply::Committed { head } = reply {
-            self.head = head;
-        }
-        Ok(reply)
-    }
-}
-
-fn write(path: PathBuf, body: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, body).unwrap();
-}
-
-fn mode(path: &Path, mode: u32) {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-fn read(path: PathBuf) -> String {
-    fs::read_to_string(path).unwrap()
-}
+use sinkd_engine::{index_path, CommitJournal, CommitOp};
+use world::{mode, read, write, World, KEY};
 
 /// Two files agreed on both sides.
 fn synced() -> World {

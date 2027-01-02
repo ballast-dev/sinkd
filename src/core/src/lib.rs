@@ -6,6 +6,7 @@ mod control;
 mod draft;
 pub mod ignore;
 mod paths;
+pub mod rootfs;
 mod session;
 
 pub use accounts::{
@@ -30,6 +31,7 @@ pub use paths::{
     hostname, hub_name, random_bytes, runtime_dir, sanitize, state_dir, user_name,
     valid_anchor_key,
 };
+pub use rootfs::{check_owned_links, read_owned, read_owned_to_string, FileKind, Meta, Root};
 pub use session::{open_session, Role};
 
 use std::path::{Path, PathBuf};
@@ -133,7 +135,7 @@ fn read_toml<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path) -> 
     if !path.exists() {
         return Ok(T::default());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = read_owned_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -271,7 +273,7 @@ pub fn clear_pair_code(state: &std::path::Path) {
 }
 
 pub fn remembered_host(state: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(state.join("server_host"))
+    read_owned_to_string(&state.join("server_host"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -310,6 +312,21 @@ mod anchor_parse {
         )
         .unwrap();
         assert_eq!(settings.watches[0].ignore, ["skip/"]);
+    }
+
+    /// Needs root to hand a link to another user; passes without checking otherwise.
+    #[test]
+    fn config_behind_another_users_link_is_refused() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        let link = dir.path().join("client.toml");
+        std::fs::write(&real, "server = \"hub\"\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::os::unix::fs::lchown(&link, Some(65534), None).unwrap();
+        assert!(load_client(Some(&link), super::ClientOverrides::default()).is_err());
     }
 
     #[test]

@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+use sinkd_core::{Meta, Root};
 
-use crate::entry::{entry_from_path, Entry};
+use crate::entry::{entry_at, Entry};
 use crate::path::safe_rel;
 
 const RECENT_MS: i64 = 2_000;
@@ -123,7 +123,12 @@ pub fn scan(
     for (dir, why) in rules.unreadable() {
         report.unreadable.insert(dir.clone(), why.clone());
     }
-    walk(root, root, previous, rules, now_ms, &mut next, &mut report);
+    match Root::open(root) {
+        Ok(top) => walk(&top, "", previous, rules, now_ms, &mut next, &mut report),
+        Err(err) => {
+            report.unreadable.insert(String::new(), err.to_string());
+        }
+    }
     for (path, item) in &previous.files {
         if report.unreadable.keys().any(|dir| within(path, dir)) {
             next.files.insert(path.clone(), item.clone());
@@ -133,39 +138,29 @@ pub fn scan(
 }
 
 fn walk(
-    root: &Path,
-    dir: &Path,
+    dir: &Root,
+    here: &str,
     previous: &Index,
     rules: &sinkd_core::Rules,
     now_ms: i64,
     next: &mut Index,
     report: &mut ScanReport,
 ) {
-    let here = relative(root, dir);
-    if report.unreadable.contains_key(&here) {
+    if report.unreadable.contains_key(here) {
         return;
     }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        // A missing folder below the root was deleted. A missing root is never a delete.
+    let names = match dir.list("") {
+        Ok(names) => names,
+        // A missing folder below the root was deleted.
         Err(err) if err.kind() == io::ErrorKind::NotFound && !here.is_empty() => return,
         Err(err) => {
-            report.unreadable.insert(here, err.to_string());
+            report.unreadable.insert(here.to_string(), err.to_string());
             return;
         }
     };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                report.unreadable.insert(here.clone(), err.to_string());
-                continue;
-            }
-        };
-        let name = entry.file_name();
-        let path = entry.path();
-        let rel = relative(root, &path);
-        let Some(name) = name.to_str() else {
+    for os_name in names {
+        let rel = join(here, &os_name.to_string_lossy());
+        let Some(name) = os_name.to_str() else {
             report
                 .unreadable
                 .insert(rel, "the name is not UTF-8".into());
@@ -177,33 +172,36 @@ fn walk(
         if safe_rel(&rel).is_err() {
             continue;
         }
-        let kind = match entry.file_type() {
-            Ok(kind) => kind,
+        let meta = match dir.metadata(name) {
+            Ok(meta) => meta,
             Err(err) => {
                 note_error(report, rel, &err);
                 continue;
             }
         };
-        if kind.is_dir() {
+        if meta.is_dir() {
             if rules.ignored(&rel, true) && !rules.descend(&rel) {
                 continue;
             }
-            match index_one(&path, previous.files.get(&rel), now_ms, report) {
+            match index_one(dir, name, meta, previous.files.get(&rel), now_ms, report) {
                 Ok(item) => {
-                    next.files.insert(rel, item);
+                    next.files.insert(rel.clone(), item);
                 }
+                Err(err) => note_error(report, rel.clone(), &err),
+            }
+            match dir.dir(name) {
+                Ok(child) => walk(&child, &rel, previous, rules, now_ms, next, report),
                 Err(err) => note_error(report, rel, &err),
             }
-            walk(root, &path, previous, rules, now_ms, next, report);
             continue;
         }
-        if !kind.is_file() && !kind.is_symlink() {
+        if !meta.is_file() && !meta.is_symlink() {
             continue;
         }
         if rules.ignored(&rel, false) {
             continue;
         }
-        match index_one(&path, previous.files.get(&rel), now_ms, report) {
+        match index_one(dir, name, meta, previous.files.get(&rel), now_ms, report) {
             Ok(item) => {
                 next.files.insert(rel, item);
             }
@@ -212,11 +210,13 @@ fn walk(
     }
 }
 
-fn relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn join(here: &str, name: &str) -> String {
+    let name = name.replace('\\', "/");
+    if here.is_empty() {
+        name
+    } else {
+        format!("{here}/{name}")
+    }
 }
 
 fn note_error(report: &mut ScanReport, rel: String, err: &io::Error) {
@@ -226,25 +226,31 @@ fn note_error(report: &mut ScanReport, rel: String, err: &io::Error) {
 }
 
 fn index_one(
-    path: &Path,
+    dir: &Root,
+    name: &str,
+    meta: Meta,
     previous: Option<&Indexed>,
     now_ms: i64,
     report: &mut ScanReport,
 ) -> io::Result<Indexed> {
-    let meta = fs::symlink_metadata(path)?;
-    let stat = stat_key(&meta);
+    let stat = StatKey {
+        size: meta.size,
+        mtime_ns: meta.mtime_ns.max(0),
+        ctime_ns: meta.ctime_ns,
+        inode: meta.inode,
+    };
     let mtime_ms = ns_to_ms(stat.mtime_ns);
     let ctime_ms = ns_to_ms(stat.ctime_ns);
     let recent = (now_ms - mtime_ms).abs() <= RECENT_MS || (now_ms - ctime_ms).abs() <= RECENT_MS;
     let reuse = previous.is_some_and(|old| old.stat == stat && !old.rehash);
     let entry = if reuse {
         if meta.is_file() {
-            fs::File::open(path)?;
+            dir.open_file(name)?;
         }
         previous.expect("reuse").entry.clone()
     } else {
         report.hashed += 1;
-        entry_from_path(path)?
+        entry_at(dir, name)?
     };
     let edit_ms = previous
         .filter(|old| old.entry.hash == entry.hash && old.edit_ms != 0)
@@ -257,33 +263,6 @@ fn index_one(
         ctime_ms,
         edit_ms,
     })
-}
-
-fn stat_key(meta: &fs::Metadata) -> StatKey {
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        StatKey {
-            size: meta.len(),
-            mtime_ns,
-            ctime_ns: meta.ctime().saturating_mul(1_000_000_000) + meta.ctime_nsec(),
-            inode: meta.ino(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        StatKey {
-            size: meta.len(),
-            mtime_ns,
-            ctime_ns: mtime_ns,
-            inode: 0,
-        }
-    }
 }
 
 fn ns_to_ms(ns: i64) -> i64 {

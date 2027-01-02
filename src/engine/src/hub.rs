@@ -2,19 +2,23 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::apply::{cleanup_staging, materialize, rename_exchange, stage_dir, Staging};
+use sinkd_core::Root;
+
+use crate::apply::{cleanup_staging, materialize, stage_dir, Staging};
 use crate::clock::{wall_ms_now, Clock};
-use crate::entry::{entry_from_path, Entry};
+use crate::entry::{entry_at, Entry};
 use crate::index::{index_path, scan, Index};
-use std::io::ErrorKind;
 use crate::journal::{commit_journal_path, CommitJournal, CommitOp};
 use crate::path::safe_rel;
 use crate::{CommitReply, PushChange, TreeFile, TreeReply};
 
 const PARTIAL_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+const STAGE: &str = ".sinkd/stage";
+const PUBLISH: &str = ".sinkd/publish";
 
 pub struct HubStore {
     pub sync_root: PathBuf,
@@ -35,20 +39,32 @@ impl HubStore {
         self.sync_root.join(anchor_key)
     }
 
+    /// The folder of `anchor_key`, reached without following a link.
+    fn open_folder(&self, anchor_key: &str) -> io::Result<Root> {
+        Root::open(&self.sync_root)?.dir(anchor_key)
+    }
+
     /// Create the folder of a new anchor. One that was indexed before and is gone
     /// stays gone: an empty stand-in would tell every client to delete its copy.
     pub fn ensure_folder(&self, anchor_key: &str) -> Result<(), String> {
-        let root = self.folder(anchor_key);
-        if root.is_dir() {
-            return Ok(());
+        let failed = |err: io::Error| format!("{anchor_key}: {err}");
+        fs::create_dir_all(&self.sync_root).map_err(failed)?;
+        match self.open_folder(anchor_key) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            // A link or a file where the folder belongs.
+            Err(err) => return Err(failed(err)),
         }
         if index_path(&self.state_dir, anchor_key)
             .try_exists()
-            .map_err(|e| e.to_string())?
+            .map_err(failed)?
         {
             return Err(format!("the hub copy of {anchor_key} is missing"));
         }
-        fs::create_dir_all(&root).map_err(|e| e.to_string())
+        Root::open(&self.sync_root)
+            .and_then(|top| top.create_dir_all(anchor_key))
+            .map_err(failed)?;
+        Ok(())
     }
 
     /// Drop what was indexed for a folder that no longer exists as an anchor.
@@ -148,29 +164,23 @@ impl HubStore {
         safe_rel(rel)?;
         let root = self.folder(anchor_key);
         let staging = Staging::open(&root).map_err(|e| e.to_string())?;
-        materialize(&staging.dir, rel, entry, bytes).map_err(|e| e.to_string())?;
+        materialize(staging.stage(), rel, entry, bytes).map_err(|e| e.to_string())?;
         staging.verify(rel, entry).map_err(|e| e.to_string())
     }
 
     pub fn needed(&self, anchor_key: &str, changes: &[PushChange]) -> Vec<String> {
-        let root = self.folder(anchor_key);
-        let staging = stage_dir(&root);
+        let top = self.open_folder(anchor_key).ok();
+        let stage = Path::new(STAGE);
         let mut need = Vec::new();
         for change in changes {
             let Some(entry) = &change.new else {
                 continue;
             };
-            let staged = staging.join(&change.path);
-            let live = root.join(&change.path);
-            let have = staged
-                .symlink_metadata()
-                .ok()
-                .and_then(|_| entry_from_path(&staged).ok())
-                .or_else(|| {
-                    live.symlink_metadata()
-                        .ok()
-                        .and_then(|_| entry_from_path(&live).ok())
-                });
+            let have = top.as_ref().and_then(|top| {
+                entry_at(top, stage.join(&change.path))
+                    .or_else(|_| entry_at(top, &change.path))
+                    .ok()
+            });
             if have.as_ref().is_none_or(|got| !got.same_content(entry)) {
                 need.push(change.path.clone());
             }
@@ -183,22 +193,22 @@ impl HubStore {
         anchor_key: &str,
         changes: &[PushChange],
     ) -> Result<Vec<String>, String> {
-        let root = self.folder(anchor_key);
+        let top = self
+            .open_folder(anchor_key)
+            .map_err(|err| format!("the hub cannot read {anchor_key}: {err}"))?;
         let index = Index::load(&index_path(&self.state_dir, anchor_key))?;
         let mut rejected = Vec::new();
         for change in changes {
-            safe_rel(&change.path)?;
-            let live = root.join(&change.path);
-            let unreadable =
-                |err: std::io::Error| format!("the hub cannot read {}: {err}", change.path);
-            let current = match live.symlink_metadata() {
+            let rel = safe_rel(&change.path)?;
+            let unreadable = |err: io::Error| format!("the hub cannot read {}: {err}", change.path);
+            let current = match top.metadata(&rel) {
                 Ok(meta) => {
                     if meta.is_file() {
-                        fs::File::open(&live).map_err(unreadable)?;
+                        top.open_file(&rel).map_err(unreadable)?;
                     }
                     Some(match index.files.get(&change.path) {
                         Some(item) => item.entry.hash,
-                        None => entry_from_path(&live).map_err(unreadable)?.hash,
+                        None => entry_at(&top, &rel).map_err(unreadable)?.hash,
                     })
                 }
                 Err(err) if is_absent(&err) => None,
@@ -212,21 +222,19 @@ impl HubStore {
     }
 
     fn check_staged(&self, anchor_key: &str, changes: &[PushChange]) -> Result<Vec<String>, String> {
-        let root = self.folder(anchor_key);
-        let staging = stage_dir(&root);
+        let top = self
+            .open_folder(anchor_key)
+            .map_err(|err| format!("the hub cannot read {anchor_key}: {err}"))?;
         let mut rejected = Vec::new();
         for change in changes {
             let Some(entry) = &change.new else {
                 continue;
             };
-            let staged = staging.join(&change.path);
-            let live = root.join(&change.path);
-            let got = if staged.symlink_metadata().is_ok() {
-                entry_from_path(&staged).ok()
-            } else if live.symlink_metadata().is_ok() {
-                entry_from_path(&live).ok()
+            let staged = Path::new(STAGE).join(&change.path);
+            let got = if top.metadata(&staged).is_ok() {
+                entry_at(&top, &staged).ok()
             } else {
-                None
+                entry_at(&top, &change.path).ok()
             };
             if got.as_ref().is_none_or(|got| !got.same_content(entry)) {
                 rejected.push(change.path.clone());
@@ -298,19 +306,21 @@ impl HubStore {
         if !sinkd_core::valid_anchor_key(&journal.anchor_key) {
             return Err("bad anchor".into());
         }
-        let root = self.folder(&journal.anchor_key);
-        self.ensure_folder(&journal.anchor_key)?;
-        let next = publish_dir(&self.sync_root, &journal.anchor_key);
-        if next.exists() {
-            fs::remove_dir_all(&next).map_err(|e| e.to_string())?;
-        }
-        snapshot_tree(&root, &next)?;
+        let key = &journal.anchor_key;
+        self.ensure_folder(key)?;
+        let failed = |err: io::Error| format!("publish {key}: {err}");
+        let top = Root::open(&self.sync_root).map_err(failed)?;
+        let publish = top.create_dir_all(PUBLISH).map_err(failed)?;
+        publish.remove_tree(key).map_err(failed)?;
+        let next = publish.create_dir_all(key).map_err(failed)?;
+        snapshot_tree(&top.dir(key).map_err(failed)?, &next).map_err(failed)?;
         apply_ops(&next, journal)?;
-        cleanup_staging(&next).map_err(|e| e.to_string())?;
-        rename_exchange(&next, &root).map_err(|e| e.to_string())?;
+        cleanup_staging(&self.sync_root.join(PUBLISH).join(key)).map_err(|e| e.to_string())?;
+        top.exchange(Path::new(PUBLISH).join(key), &top, key)
+            .map_err(failed)?;
         // The commit is live now. Leftovers are cleared by the next one.
-        let _ = fs::remove_dir_all(&next);
-        let _ = cleanup_staging(&root);
+        let _ = publish.remove_tree(key);
+        let _ = cleanup_staging(&self.folder(key));
         Ok(())
     }
 
@@ -328,14 +338,16 @@ impl HubStore {
     }
 
     pub fn drop_old_partials(&self, anchor_key: &str) -> Result<(), String> {
-        let partial = self.folder(anchor_key).join(".sinkd").join("partial");
-        if !partial.exists() {
+        let Ok(partial) = self
+            .open_folder(anchor_key)
+            .and_then(|top| top.dir(".sinkd/partial"))
+        else {
             return Ok(());
-        }
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        prune_old(&partial, now)?;
+        prune_old(&partial, now).map_err(|e| e.to_string())?;
         cleanup_staging(&self.folder(anchor_key)).map_err(|e| e.to_string())
     }
 
@@ -344,42 +356,22 @@ impl HubStore {
     }
 }
 
-fn prune_old(dir: &Path, now: u64) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if path.is_dir() {
-            prune_old(&path, now)?;
+fn prune_old(dir: &Root, now: u64) -> io::Result<()> {
+    for name in dir.list("")? {
+        let meta = dir.metadata(&name)?;
+        if meta.is_dir() {
+            prune_old(&dir.dir(&name)?, now)?;
             continue;
         }
-        let age = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| now.saturating_sub(d.as_secs()));
-        if age > PARTIAL_KEEP_SECS {
-            let _ = fs::remove_file(&path);
+        let modified = u64::try_from(meta.mtime_ns / 1_000_000_000).unwrap_or(0);
+        if now.saturating_sub(modified) > PARTIAL_KEEP_SECS {
+            let _ = dir.remove_file(&name);
         }
     }
     Ok(())
 }
 
-fn flush(path: &Path) -> Result<(), String> {
-    if path.is_file() {
-        fs::File::open(path)
-            .and_then(|file| file.sync_all())
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-fn publish_dir(sync_root: &Path, anchor_key: &str) -> PathBuf {
-    sync_root.join(".sinkd").join("publish").join(anchor_key)
-}
-
-fn apply_ops(root: &Path, journal: &CommitJournal) -> Result<(), String> {
-    let staging = stage_dir(root);
+fn apply_ops(root: &Root, journal: &CommitJournal) -> Result<(), String> {
     let mut ops: Vec<&CommitOp> = journal.ops.iter().collect();
     // Deletes first and deepest first, so a folder is empty by the time it is removed.
     ops.sort_by(|a, b| match (a.delete, b.delete) {
@@ -388,10 +380,9 @@ fn apply_ops(root: &Path, journal: &CommitJournal) -> Result<(), String> {
         (a_delete, b_delete) => b_delete.cmp(&a_delete),
     });
     for op in ops {
-        safe_rel(&op.path)?;
-        let live = root.join(&op.path);
-        let failed = |err: std::io::Error| format!("{}: {err}", op.path);
-        let present = match live.symlink_metadata() {
+        let live = safe_rel(&op.path)?;
+        let failed = |err: io::Error| format!("{}: {err}", op.path);
+        let present = match root.metadata(&live) {
             Ok(meta) => Some(meta),
             Err(err) if is_absent(&err) => None,
             Err(err) => return Err(failed(err)),
@@ -399,9 +390,9 @@ fn apply_ops(root: &Path, journal: &CommitJournal) -> Result<(), String> {
         if op.delete {
             let Some(meta) = present else { continue };
             let removed = if meta.is_dir() {
-                fs::remove_dir(&live)
+                root.remove_dir(&live)
             } else {
-                fs::remove_file(&live)
+                root.remove_file(&live)
             };
             match removed {
                 Ok(()) => {}
@@ -411,61 +402,56 @@ fn apply_ops(root: &Path, journal: &CommitJournal) -> Result<(), String> {
             }
             continue;
         }
-        let staged = staging.join(&op.path);
-        let staged_meta = match staged.symlink_metadata() {
+        let staged = Path::new(STAGE).join(&live);
+        let staged_meta = match root.metadata(&staged) {
             Ok(meta) => meta,
             // Already applied, or the live copy matched and nothing was sent.
             Err(err) if is_absent(&err) && present.is_some() => continue,
             Err(err) => return Err(failed(err)),
         };
         if staged_meta.is_dir() {
-            if present.as_ref().is_some_and(|meta| !meta.is_dir()) {
-                fs::remove_file(&live).map_err(failed)?;
+            if present.is_some_and(|meta| !meta.is_dir()) {
+                root.remove_file(&live).map_err(failed)?;
             }
-            fs::create_dir_all(&live).map_err(failed)?;
+            root.create_dir_all(&live).map_err(failed)?;
             continue;
         }
         if let Some(parent) = live.parent() {
-            fs::create_dir_all(parent).map_err(failed)?;
+            root.create_dir_all(parent).map_err(failed)?;
         }
         if present.is_some_and(|meta| meta.is_dir()) {
-            fs::remove_dir_all(&live).map_err(failed)?;
+            root.remove_tree(&live).map_err(failed)?;
         }
-        flush(&staged)?;
-        fs::rename(&staged, &live).map_err(failed)?;
+        if staged_meta.is_file() {
+            root.open_file(&staged)
+                .and_then(|file| file.sync_all())
+                .map_err(failed)?;
+        }
+        root.rename(&staged, root, &live).map_err(failed)?;
     }
     Ok(())
 }
 
-fn is_absent(err: &std::io::Error) -> bool {
+fn is_absent(err: &io::Error) -> bool {
     matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-fn snapshot_tree(from: &Path, to: &Path) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    let entries = match fs::read_dir(from) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.to_string()),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+/// Copy a folder as it is: files are shared, links stay links, none is followed.
+fn snapshot_tree(from: &Root, to: &Root) -> io::Result<()> {
+    for name in from.list("")? {
+        let meta = from.metadata(&name)?;
         if meta.is_dir() {
-            snapshot_tree(&src, &dst)?;
-        } else if meta.file_type().is_symlink() {
-            let target = fs::read_link(&src).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &dst).map_err(|e| e.to_string())?;
-            #[cfg(not(unix))]
-            {
-                let _ = target;
-                fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+            snapshot_tree(&from.dir(&name)?, &to.create_dir_all(&name)?)?;
+        } else if meta.is_symlink() {
+            to.symlink(from.read_link(&name)?, &name)?;
+        } else if let Err(err) = from.hard_link(&name, to, &name) {
+            if !meta.is_file() {
+                return Err(err);
             }
-        } else if fs::hard_link(&src, &dst).is_err() {
-            fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+            let mut source = from.open_file(&name)?;
+            let mut copy = to.create_file(&name)?;
+            io::copy(&mut source, &mut copy)?;
+            copy.set_permissions(source.metadata()?.permissions())?;
         }
     }
     Ok(())

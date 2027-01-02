@@ -2,15 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+use sinkd_core::Root;
 
 use crate::apply::{
     cleanup_staging, delete_live, recheck_displaced, swap_in, Displaced, Staging,
 };
 use crate::clock::{edit_age_ms, Clock};
-use crate::entry::{Entry, Kind};
+use crate::entry::{entry_at, Entry, Kind};
 use crate::index::{changed, index_path, scan, Index, ScanReport};
 use crate::journal::{journal_path, EditJournal};
+use crate::path::safe_rel;
 use crate::plan::{plan, Action};
 use crate::{CommitReply, Link, Probe, PushChange, TreeReply};
 
@@ -148,7 +152,7 @@ impl ClientPass<'_> {
                         .get(&item.path)
                         .is_some_and(|entry| entry.kind == Kind::Dir)
                     {
-                        fs::create_dir_all(self.root.join(&item.path)).map_err(|e| e.to_string())?;
+                        self.make_dir(&item.path, local.get(&item.path))?;
                     } else {
                         pulls.push(item.path);
                     }
@@ -162,20 +166,13 @@ impl ClientPass<'_> {
                         pushes.push(item.path);
                     } else {
                         if let Some(local_entry) = local.get(&item.path) {
-                            save_conflict(
-                                &self.conflicts,
-                                &self.root,
-                                &item.path,
-                                local_entry,
-                                Some(&self.root.join(&item.path)),
-                            )?;
+                            self.save_conflict(&item.path, local_entry, &self.root, &item.path)?;
                         }
                         if hub_files
                             .get(&item.path)
                             .is_some_and(|entry| entry.kind == Kind::Dir)
                         {
-                            fs::create_dir_all(self.root.join(&item.path))
-                                .map_err(|e| e.to_string())?;
+                            self.make_dir(&item.path, local.get(&item.path))?;
                         } else {
                             pulls.push(item.path);
                         }
@@ -193,13 +190,7 @@ impl ClientPass<'_> {
                     .get(path)
                     .ok_or_else(|| format!("hub tree missing {path}"))?;
                 staging.verify(path, expected).map_err(|e| e.to_string())?;
-                save_conflict(
-                    &self.conflicts,
-                    &self.root,
-                    path,
-                    expected,
-                    Some(&staging.dir.join(path)),
-                )?;
+                self.save_conflict(path, expected, &staging.dir, path)?;
             }
         }
         if !pulls.is_empty() {
@@ -286,6 +277,80 @@ impl ClientPass<'_> {
         report.idle = report.pulled == 0 && report.pushed == 0 && restored.is_empty();
         Ok(report)
     }
+}
+
+impl ClientPass<'_> {
+    /// Make a folder the hub has. A link in its place is replaced, never followed.
+    fn make_dir(&self, rel: &str, scanned: Option<&Entry>) -> Result<(), String> {
+        let rel_path = safe_rel(rel)?;
+        let failed = |err: io::Error| format!("{rel}: {err}");
+        let top = Root::open(&self.root).map_err(failed)?;
+        if scanned.is_some_and(|entry| entry.kind == Kind::Symlink)
+            && entry_at(&top, &rel_path).is_ok_and(|now| Some(&now) == scanned)
+        {
+            top.remove_file(&rel_path).map_err(failed)?;
+        }
+        top.create_dir_all(&rel_path).map_err(failed)?;
+        Ok(())
+    }
+
+    /// Keep the losing copy of `rel`, read from `from_rel` below `from`.
+    fn save_conflict(
+        &self,
+        rel: &str,
+        entry: &Entry,
+        from: &Path,
+        from_rel: &str,
+    ) -> Result<(), String> {
+        let anchor = self
+            .root
+            .file_name()
+            .map_or_else(|| "anchor".into(), |name| name.to_string_lossy().into_owned());
+        let rel_path = safe_rel(rel)?;
+        let name = rel_path
+            .file_name()
+            .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
+        let name = format!("{name}.sinkd-conflict-{}", hex8(&entry.hash));
+        let parent = rel_path.parent().unwrap_or(Path::new(""));
+        copy_into(
+            &self.conflicts,
+            &Path::new(&anchor).join(parent),
+            &name,
+            from,
+            &safe_rel(from_rel)?,
+        )
+        .map_err(|err| format!("cannot keep a copy of {rel}: {err}"))
+    }
+}
+
+/// Copy a file or link to `conflicts/dir/name` without following any link below either root.
+fn copy_into(
+    conflicts: &Path,
+    dir: &Path,
+    name: &str,
+    from: &Path,
+    rel: &Path,
+) -> io::Result<()> {
+    fs::create_dir_all(conflicts)?;
+    let dest = Root::open(conflicts)?.create_dir_all(dir)?;
+    let from = Root::open(from)?;
+    let meta = match from.metadata(rel) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.is_symlink() {
+        let target = from.read_link(rel)?;
+        dest.remove_tree(name)?;
+        dest.symlink(target, name)?;
+    } else if meta.is_file() {
+        let mut source = from.open_file(rel)?;
+        dest.remove_tree(name)?;
+        let mut copy = dest.create_file(name)?;
+        io::copy(&mut source, &mut copy)?;
+        copy.set_permissions(source.metadata()?.permissions())?;
+    }
+    Ok(())
 }
 
 /// The durable index is the last agreed tree, not whatever the disk holds now.
@@ -391,41 +456,6 @@ fn ages_for(index: &Index, journal: &EditJournal, clock: &dyn Clock) -> BTreeMap
 
 fn age_from_edit(now_ms: i64, edit_ms: i64) -> u64 {
     u64::try_from(now_ms.saturating_sub(edit_ms).max(0)).unwrap_or(0)
-}
-
-fn save_conflict(
-    conflicts: &Path,
-    root: &Path,
-    rel: &str,
-    entry: &Entry,
-    live: Option<&Path>,
-) -> Result<(), String> {
-    let anchor = root
-        .file_name()
-        .map_or_else(|| "anchor".into(), |name| name.to_string_lossy().into_owned());
-    let name = Path::new(rel)
-        .file_name()
-        .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
-    let parent = Path::new(rel).parent().unwrap_or(Path::new(""));
-    let short = hex8(&entry.hash);
-    let dest = conflicts
-        .join(anchor)
-        .join(parent)
-        .join(format!("{name}.sinkd-conflict-{short}"));
-    if let Some(dir) = dest.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    if let Some(live) = live {
-        if live.is_file() {
-            fs::copy(live, &dest).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-    }
-    if entry.kind == crate::entry::Kind::File {
-        // Hub bytes are saved after pull when the local copy lost.
-        let _ = dest;
-    }
-    Ok(())
 }
 
 fn hex8(hash: &[u8; 32]) -> String {

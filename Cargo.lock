@@ -6101,6 +6101,7 @@ dependencies = [
  "sinkd-engine",
  "sinkd-proto",
  "socket2 0.5.10",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",

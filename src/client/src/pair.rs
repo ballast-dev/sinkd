@@ -160,8 +160,8 @@ pub async fn pair_with(
     };
     write_frame(&mut sock, code.trim().as_bytes()).await?;
     write_frame(&mut sock, password.as_bytes()).await?;
-    let old_id = std::fs::read_to_string(state.join("id")).unwrap_or_default();
-    let old_secret = std::fs::read(state.join("secret")).unwrap_or_default();
+    let old_id = sinkd_core::read_owned_to_string(&state.join("id")).unwrap_or_default();
+    let old_secret = sinkd_core::read_owned(&state.join("secret")).unwrap_or_default();
     write_frame(&mut sock, old_id.trim().as_bytes()).await?;
     write_frame(&mut sock, &old_secret).await?;
     let status = read_frame(&mut sock).await?;
@@ -240,7 +240,7 @@ pub async fn hub_fingerprint(host: &str, port: u16) -> Result<String, String> {
 }
 
 fn confirm_switch(state: &Path, user: &str, allowed: bool) -> Result<(), String> {
-    let Ok(previous) = std::fs::read_to_string(state.join("user")) else {
+    let Ok(previous) = sinkd_core::read_owned_to_string(&state.join("user")) else {
         return Ok(());
     };
     let previous = previous.trim();

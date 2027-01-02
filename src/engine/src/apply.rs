@@ -1,10 +1,12 @@
 //! Staging, hash check, and atomic swap.
 
-use std::fs::{self, File};
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::entry::{entry_from_path, hash_file, Entry, Kind};
+use sinkd_core::Root;
+
+use crate::entry::{entry_at, hash_bytes, Entry, Kind};
 use crate::path::{safe_rel, write_through_symlink};
 
 #[derive(Debug)]
@@ -42,25 +44,28 @@ pub struct Displaced {
 pub struct Staging {
     pub root: PathBuf,
     pub dir: PathBuf,
+    top: Root,
+    stage: Root,
 }
 
 impl Staging {
     pub fn open(root: &Path) -> Result<Self, ApplyError> {
-        if !root.is_dir() {
+        let Ok(top) = Root::open(root) else {
             return Err(ApplyError::Io(format!(
                 "{}: folder is missing",
                 root.display()
             )));
-        }
-        let dir = stage_dir(root);
-        fs::create_dir_all(&dir)?;
-        let gitignore = root.join(".sinkd").join(".gitignore");
-        if !gitignore.exists() {
-            fs::write(&gitignore, "*\n")?;
+        };
+        let own = top.create_dir_all(".sinkd")?;
+        let stage = own.create_dir_all("stage")?;
+        if own.metadata(".gitignore").is_err() {
+            own.create_file(".gitignore")?.write_all(b"*\n")?;
         }
         Ok(Self {
             root: root.to_path_buf(),
-            dir,
+            dir: stage_dir(root),
+            top,
+            stage,
         })
     }
 
@@ -69,9 +74,12 @@ impl Staging {
         self.dir.join(rel)
     }
 
+    pub(crate) fn stage(&self) -> &Root {
+        &self.stage
+    }
+
     pub fn verify(&self, rel: &str, expected: &Entry) -> Result<(), ApplyError> {
-        let path = self.staged_path(rel);
-        let got = entry_from_path(&path)?;
+        let got = entry_at(&self.stage, rel)?;
         if got.same_content(expected) {
             Ok(())
         } else {
@@ -87,6 +95,8 @@ pub fn stage_dir(root: &Path) -> PathBuf {
     root.join(".sinkd").join("stage")
 }
 
+const DISPLACED: &str = ".sinkd/displaced";
+
 /// Swap a verified staged file onto the live path. Returns the displaced copy, if any.
 pub fn swap_in(
     staging: &Staging,
@@ -99,39 +109,29 @@ pub fn swap_in(
             path: rel.to_string(),
         });
     }
-    let live = staging.root.join(&rel_path);
-    let staged = staging.staged_path(rel);
-    if let Some(parent) = live.parent() {
-        fs::create_dir_all(parent)?;
+    let (top, stage) = (&staging.top, &staging.stage);
+    if let Some(parent) = rel_path.parent() {
+        top.create_dir_all(parent)?;
+        stage.create_dir_all(parent)?;
     }
-    if let Some(parent) = staged.parent() {
-        fs::create_dir_all(parent)?;
+    if stage.metadata(&rel_path)?.is_file() {
+        stage.open_file(&rel_path)?.sync_all()?;
     }
-    flush_path(&staged)?;
-    if !live.exists() && live.symlink_metadata().is_err() {
-        rename_noreplace(&staged, &live)?;
+    if is_missing(top, &rel_path) {
+        stage.rename_noreplace(&rel_path, top, &rel_path)?;
         return Ok(None);
     }
-    let displaced_dir = staging.root.join(".sinkd").join("displaced");
-    fs::create_dir_all(&displaced_dir)?;
-    let displaced = displaced_dir.join(rel.replace('/', "__"));
-    if displaced.exists() {
-        let _ = fs::remove_file(&displaced);
-        let _ = fs::remove_dir_all(&displaced);
+    let displaced_dir = top.create_dir_all(DISPLACED)?;
+    let name = rel.replace('/', "__");
+    let _ = displaced_dir.remove_tree(&name);
+    exchange_or_rename(stage, &rel_path, top, &rel_path)?;
+    if !is_missing(stage, &rel_path) {
+        stage.rename(&rel_path, &displaced_dir, &name)?;
     }
-    exchange_or_rename(&staged, &live)?;
-    if staged.exists() || staged.symlink_metadata().is_ok() {
-        fs::rename(&staged, &displaced).or_else(|_| {
-            copy_then_remove(&staged, &displaced)?;
-            Ok::<(), io::Error>(())
-        })?;
-    } else if live.symlink_metadata().is_ok() && expected_live.is_some() {
-        // Exchange left the old live file at `staged` only when both existed.
-    }
-    if let Some(expected) = expected_live.filter(|_| displaced.symlink_metadata().is_ok()) {
-        if !entry_from_path(&displaced).is_ok_and(|actual| expected.same_content(&actual)) {
+    if let Some(expected) = expected_live.filter(|_| !is_missing(&displaced_dir, name.as_ref())) {
+        if !entry_at(&displaced_dir, &name).is_ok_and(|actual| expected.same_content(&actual)) {
             // Put the unexpected file back and ask the caller to replan.
-            let _ = exchange_or_rename(&displaced, &live);
+            let _ = exchange_or_rename(&displaced_dir, name.as_ref(), top, &rel_path);
             return Err(ApplyError::Displaced {
                 path: rel.to_string(),
             });
@@ -139,37 +139,42 @@ pub fn swap_in(
     }
     Ok(Some(Displaced {
         path: rel.to_string(),
-        staged: displaced,
+        staged: staging.root.join(DISPLACED).join(name),
         expected: expected_live.cloned(),
     }))
 }
 
-pub fn delete_live(root: &Path, rel: &str, expected: Option<&Entry>) -> Result<Option<Displaced>, ApplyError> {
+pub fn delete_live(
+    root: &Path,
+    rel: &str,
+    expected: Option<&Entry>,
+) -> Result<Option<Displaced>, ApplyError> {
     let rel_path = safe_rel(rel).map_err(ApplyError::Io)?;
     if write_through_symlink(root, &rel_path) {
         return Err(ApplyError::SymlinkParent {
             path: rel.to_string(),
         });
     }
-    let live = root.join(&rel_path);
-    if live.symlink_metadata().is_err() {
-        return Ok(None);
+    let top = Root::open(root)?;
+    match top.metadata(&rel_path) {
+        Ok(_) => {}
+        Err(err) if is_absent(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
     }
     if let Some(expected) = expected {
-        let actual = entry_from_path(&live)?;
+        let actual = entry_at(&top, &rel_path)?;
         if !expected.same_content(&actual) {
             return Err(ApplyError::Displaced {
                 path: rel.to_string(),
             });
         }
     }
-    let displaced_dir = root.join(".sinkd").join("displaced");
-    fs::create_dir_all(&displaced_dir)?;
-    let displaced = displaced_dir.join(rel.replace('/', "__"));
-    fs::rename(&live, &displaced)?;
+    let displaced_dir = top.create_dir_all(DISPLACED)?;
+    let name = rel.replace('/', "__");
+    top.rename(&rel_path, &displaced_dir, &name)?;
     Ok(Some(Displaced {
         path: rel.to_string(),
-        staged: displaced,
+        staged: root.join(DISPLACED).join(name),
         expected: expected.cloned(),
     }))
 }
@@ -177,25 +182,31 @@ pub fn delete_live(root: &Path, rel: &str, expected: Option<&Entry>) -> Result<O
 /// Recheck displaced files after the next scan. Restore a write that landed on the open inode.
 pub fn recheck_displaced(root: &Path, items: &[Displaced]) -> Result<Vec<String>, ApplyError> {
     let mut restored = Vec::new();
+    let top = match Root::open(root) {
+        Ok(top) => top,
+        Err(err) if is_absent(&err) => return Ok(restored),
+        Err(err) => return Err(err.into()),
+    };
     for item in items {
-        if item.staged.symlink_metadata().is_err() {
+        let Ok(staged) = item.staged.strip_prefix(root) else {
+            continue;
+        };
+        if top.metadata(staged).is_err() {
             continue;
         }
-        let actual = entry_from_path(&item.staged).ok();
+        let actual = entry_at(&top, staged).ok();
         let changed = match (&item.expected, &actual) {
             (Some(expected), Some(actual)) => !expected.same_content(actual),
             // Nothing that cannot be read is thrown away.
             (_, None) | (None, Some(_)) => true,
         };
         if changed {
-            let live = root.join(&item.path);
-            if live.symlink_metadata().is_err() {
-                fs::rename(&item.staged, &live)?;
+            if is_missing(&top, Path::new(&item.path)) {
+                top.rename(staged, &top, &item.path)?;
                 restored.push(item.path.clone());
             }
         } else {
-            let _ = fs::remove_file(&item.staged);
-            let _ = fs::remove_dir_all(&item.staged);
+            let _ = top.remove_tree(staged);
         }
     }
     cleanup_staging(root)?;
@@ -203,66 +214,56 @@ pub fn recheck_displaced(root: &Path, items: &[Displaced]) -> Result<Vec<String>
 }
 
 pub fn cleanup_staging(root: &Path) -> Result<(), ApplyError> {
-    let sinkd = root.join(".sinkd");
-    if !sinkd.exists() {
+    let Ok(top) = Root::open(root) else {
         return Ok(());
-    }
-    remove_if_empty(&sinkd.join("stage"))?;
-    remove_if_empty(&sinkd.join("displaced"))?;
-    remove_if_empty(&sinkd.join("partial"))?;
-    // Keep .gitignore only while the folder still has other entries.
-    if dir_is_empty_except_gitignore(&sinkd)? {
-        let _ = fs::remove_file(sinkd.join(".gitignore"));
-        let _ = fs::remove_dir(&sinkd);
-    }
-    Ok(())
-}
-
-fn dir_is_empty_except_gitignore(dir: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name() != ".gitignore" {
-            return Ok(false);
+    };
+    let Ok(own) = top.dir(".sinkd") else {
+        return Ok(());
+    };
+    for name in ["stage", "displaced", "partial"] {
+        match own.remove_dir(name) {
+            Err(err) if !is_absent(&err) && err.kind() != io::ErrorKind::DirectoryNotEmpty => {
+                return Err(err.into());
+            }
+            _ => {}
         }
     }
-    Ok(true)
-}
-
-fn remove_if_empty(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() && fs::read_dir(dir)?.next().is_none() {
-        fs::remove_dir(dir)?;
+    // Keep .gitignore only while the folder still has other entries.
+    if own.list("")?.iter().all(|name| name == ".gitignore") {
+        let _ = own.remove_file(".gitignore");
+        let _ = top.remove_dir(".sinkd");
     }
     Ok(())
 }
 
-pub fn materialize(root: &Path, rel: &str, entry: &Entry, bytes: Option<&[u8]>) -> Result<(), ApplyError> {
+pub(crate) fn materialize(
+    root: &Root,
+    rel: &str,
+    entry: &Entry,
+    bytes: Option<&[u8]>,
+) -> Result<(), ApplyError> {
     let rel_path = safe_rel(rel).map_err(ApplyError::Io)?;
-    if write_through_symlink(root, &rel_path) {
-        return Err(ApplyError::SymlinkParent {
-            path: rel.to_string(),
-        });
+    if let Some(parent) = rel_path.parent() {
+        root.create_dir_all(parent)?;
     }
-    let dest = root.join(rel_path);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let linked = root.metadata(&rel_path).is_ok_and(|meta| meta.is_symlink());
     match entry.kind {
         Kind::Dir => {
-            fs::create_dir_all(&dest)?;
+            root.create_dir_all(&rel_path)?;
         }
         Kind::Symlink => {
-            if dest.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(&dest);
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&entry.target, &dest)?;
+            let _ = root.remove_file(&rel_path);
+            root.symlink(&entry.target, &rel_path)?;
         }
         Kind::File => {
             let data = bytes.ok_or_else(|| ApplyError::Io("missing file bytes".into()))?;
-            fs::write(&dest, data)?;
-            set_exec(&dest, entry.exec)?;
-            let (hash, _) = hash_file(&dest)?;
-            if hash != entry.hash {
+            if linked {
+                root.remove_file(&rel_path)?;
+            }
+            let mut file = root.create_file(&rel_path)?;
+            file.write_all(data)?;
+            set_exec(&file, entry.exec)?;
+            if hash_bytes(data) != entry.hash {
                 return Err(ApplyError::HashMismatch {
                     path: rel.to_string(),
                 });
@@ -272,175 +273,55 @@ pub fn materialize(root: &Path, rel: &str, entry: &Entry, bytes: Option<&[u8]>) 
     Ok(())
 }
 
-fn set_exec(path: &Path, exec: bool) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path)?.permissions();
-        let mut mode = perms.mode();
-        if exec {
-            mode |= 0o111;
-        } else {
-            mode &= !0o111;
-        }
-        perms.set_mode(mode);
-        fs::set_permissions(path, perms)?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, exec);
-    }
-    Ok(())
-}
-
-fn flush_path(path: &Path) -> io::Result<()> {
-    if path.is_file() {
-        File::open(path)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn copy_then_remove(src: &Path, dest: &Path) -> io::Result<()> {
-    if src.is_dir() {
-        copy_dir(src, dest)?;
-        fs::remove_dir_all(src)?;
+fn set_exec(file: &File, exec: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = file.metadata()?.permissions();
+    let mut mode = perms.mode();
+    if exec {
+        mode |= 0o111;
     } else {
-        fs::copy(src, dest)?;
-        fs::remove_file(src)?;
+        mode &= !0o111;
     }
-    Ok(())
+    perms.set_mode(mode);
+    file.set_permissions(perms)
 }
 
-fn copy_dir(src: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let to = dest.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &to)?;
-        } else {
-            fs::copy(entry.path(), to)?;
-        }
-    }
-    Ok(())
+fn is_absent(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
-fn exchange_or_rename(staged: &Path, live: &Path) -> io::Result<()> {
-    if live.symlink_metadata().is_err() {
-        return rename_noreplace(staged, live);
+fn is_missing(root: &Root, rel: &Path) -> bool {
+    root.metadata(rel).is_err_and(|err| is_absent(&err))
+}
+
+fn exchange_or_rename(from: &Root, rel: &Path, to: &Root, to_rel: &Path) -> io::Result<()> {
+    if is_missing(to, to_rel) {
+        return from.rename_noreplace(rel, to, to_rel);
     }
-    if rename_exchange(staged, live).is_ok() {
+    if from.exchange(rel, to, to_rel).is_ok() {
         return Ok(());
     }
     // Two-rename fallback for filesystems without swap.
-    let tmp = live.with_extension("sinkd-swap");
-    fs::rename(live, &tmp)?;
-    match fs::rename(staged, live) {
-        Ok(()) => {
-            fs::rename(&tmp, staged)?;
-            Ok(())
-        }
+    let tmp = to_rel.with_extension("sinkd-swap");
+    to.rename(to_rel, to, &tmp)?;
+    match from.rename(rel, to, to_rel) {
+        Ok(()) => to.rename(&tmp, from, rel),
         Err(err) => {
-            let _ = fs::rename(&tmp, live);
+            let _ = to.rename(&tmp, to, to_rel);
             Err(err)
         }
     }
 }
 
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    if rename_noreplace_sys(from, to).is_ok() {
-        return Ok(());
-    }
-    if to.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "destination exists",
-        ));
-    }
-    fs::rename(from, to)
-}
-
-pub(crate) fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
-    renameat_flags(a, b, exchange_flag())
-}
-
-fn rename_noreplace_sys(a: &Path, b: &Path) -> io::Result<()> {
-    renameat_flags(a, b, noreplace_flag())
-}
-
-fn exchange_flag() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        libc::RENAME_EXCHANGE
-    }
-    #[cfg(target_os = "macos")]
-    {
-        libc::RENAME_SWAP
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
-}
-
-fn noreplace_flag() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        libc::RENAME_NOREPLACE
-    }
-    #[cfg(target_os = "macos")]
-    {
-        libc::RENAME_EXCL
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
-}
-
-fn renameat_flags(a: &Path, b: &Path, flags: u32) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let a = CString::new(a.as_os_str().as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let b = CString::new(b.as_os_str().as_bytes())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let rc = unsafe {
-            #[cfg(target_os = "linux")]
-            {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    a.as_ptr(),
-                    libc::AT_FDCWD,
-                    b.as_ptr(),
-                    flags,
-                ) as i32
-            }
-            #[cfg(target_os = "macos")]
-            {
-                libc::renameatx_np(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), flags)
-            }
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (a, b, flags);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "no swap"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
-    use crate::entry::{hash_bytes, Entry};
+    use crate::entry::Entry;
 
     #[test]
     fn swap_replaces_live_and_keeps_displaced() {

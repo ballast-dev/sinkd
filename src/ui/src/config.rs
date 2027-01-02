@@ -57,7 +57,7 @@ pub fn ignore_list(text: &str) -> Vec<String> {
 }
 
 fn read_ui() -> Ui {
-    let Ok(text) = fs::read_to_string(ui_path()) else {
+    let Ok(text) = sinkd_core::read_owned_to_string(&ui_path()) else {
         return Ui::default();
     };
     toml::from_str(&text).unwrap_or_default()

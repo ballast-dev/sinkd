@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sinkd_core::Rules;
+use sinkd_core::{Root, Rules};
 
 use crate::bind as sys;
 
@@ -306,6 +306,10 @@ impl Job {
                     .unwrap_or(dir)
                     .join("partial");
                 std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+                // Partial files must not be redirected out through a planted link.
+                if std::fs::symlink_metadata(&partial).map_err(|e| e.to_string())?.is_symlink() {
+                    return Err(format!("{} is a link", partial.display()));
+                }
                 let partial_c =
                     CString::new(partial.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
                 opts.run.keep_partial = 1;
@@ -467,22 +471,27 @@ pub fn sync_socket_keyed(
 /// Files larger than 64 MiB are left for a full transfer.
 pub fn seed_delta(live: &Path, dest: &Path, paths: &[String]) -> Result<(), String> {
     const MAX: u64 = 64 * 1024 * 1024;
+    let Ok(live) = Root::open(live) else {
+        return Ok(());
+    };
+    let dest = Root::open(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     for path in paths {
-        let src = live.join(path);
-        let Ok(meta) = src.symlink_metadata() else {
+        let Ok(meta) = live.metadata(path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX {
+        if !meta.is_file() || meta.size > MAX || dest.metadata(path).is_ok() {
             continue;
         }
-        let dst = dest.join(path);
-        if dst.exists() {
-            continue;
-        }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        let copy = || -> std::io::Result<()> {
+            if let Some(parent) = Path::new(path).parent() {
+                dest.create_dir_all(parent)?;
+            }
+            let mut source = live.open_file(path)?;
+            let mut target = dest.create_file(path)?;
+            std::io::copy(&mut source, &mut target)?;
+            target.set_permissions(source.metadata()?.permissions())
+        };
+        copy().map_err(|e| format!("{path}: {e}"))?;
     }
     Ok(())
 }
@@ -582,6 +591,40 @@ impl Drop for Seal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seed_delta_does_not_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (live, stage, outside) = (
+            tmp.path().join("live"),
+            tmp.path().join("stage"),
+            tmp.path().join("outside"),
+        );
+        std::fs::create_dir_all(live.join("door")).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(live.join("door/new"), b"n").unwrap();
+        std::os::unix::fs::symlink(&outside, stage.join("door")).unwrap();
+        let _ = super::seed_delta(&live, &stage, &["door/new".into()]);
+        assert!(!outside.join("new").exists());
+    }
+
+    #[test]
+    fn receive_refuses_a_linked_partial_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("stage")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("partial")).unwrap();
+        let job = super::Job::open_fd(
+            super::Opts::default(),
+            super::Side::Receive,
+            &tmp.path().join("stage"),
+            0,
+            1,
+            super::Rules::default(),
+        );
+        assert!(job.is_err());
+    }
+
     use std::fs;
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;

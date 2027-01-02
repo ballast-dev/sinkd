@@ -20,6 +20,9 @@ pub async fn open_session(
     key_pem: &Path,
     role: Role<'_>,
 ) -> Result<zenoh::Session, String> {
+    for path in [ca_pem, cert_pem, key_pem] {
+        crate::check_owned_links(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let ca = esc(ca_pem);
     let cert = esc(cert_pem);
     let key = esc(key_pem);

@@ -110,7 +110,7 @@ pub fn remove_folder(
 pub fn ensure_default_anchor(config: Option<&Path>) -> Result<(), String> {
     let path = config_path(config);
     if path.exists() {
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let text = sinkd_core::read_owned_to_string(&path).map_err(|e| e.to_string())?;
         if text.contains("anchors") {
             return Ok(());
         }

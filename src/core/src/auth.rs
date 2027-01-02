@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
 
+use crate::rootfs::{read_owned, read_owned_to_string};
 use crate::atomic_write;
 use crate::paths::{hex_decode, hex_encode, random_bytes};
 
@@ -63,7 +64,7 @@ pub fn ensure_server_identity(state: &Path) -> Result<ServerIdentity, String> {
     let cert_path = state.join("cert.pem");
     let key_path = state.join("key.pem");
     if id_path.exists() && ca_path.exists() && cert_path.exists() && key_path.exists() {
-        let id = fs::read_to_string(&id_path).map_err(|e| e.to_string())?;
+        let id = read_owned_to_string(&id_path).map_err(|e| e.to_string())?;
         return Ok(ServerIdentity {
             id: id.trim().to_string(),
             ca_pem: ca_path,
@@ -97,8 +98,8 @@ pub fn issue_client(
     state: &Path,
     client_id: &str,
 ) -> Result<(String, String, String, [u8; 32]), String> {
-    let ca_pem = fs::read_to_string(state.join("ca.pem")).map_err(|e| e.to_string())?;
-    let ca_key_pem = fs::read_to_string(state.join("ca.key")).map_err(|e| e.to_string())?;
+    let ca_pem = read_owned_to_string(&state.join("ca.pem")).map_err(|e| e.to_string())?;
+    let ca_key_pem = read_owned_to_string(&state.join("ca.key")).map_err(|e| e.to_string())?;
     let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
     let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| e.to_string())?;
     let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
@@ -121,8 +122,10 @@ pub fn load_peers(state: &Path) -> Result<HashMap<String, [u8; 32]>, String> {
         return Ok(peers);
     }
     let path = peers_path(state);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Ok(HashMap::new());
+    let text = match read_owned_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let mut peers = HashMap::new();
     for line in text.lines() {
@@ -181,8 +184,8 @@ pub fn ensure_web_cert(state: &Path) -> Result<(PathBuf, PathBuf), String> {
     if cert_path.exists() && key_path.exists() {
         return Ok((cert_path, key_path));
     }
-    let ca_pem = fs::read_to_string(state.join("ca.pem")).map_err(|e| e.to_string())?;
-    let ca_key_pem = fs::read_to_string(state.join("ca.key")).map_err(|e| e.to_string())?;
+    let ca_pem = read_owned_to_string(&state.join("ca.pem")).map_err(|e| e.to_string())?;
+    let ca_key_pem = read_owned_to_string(&state.join("ca.key")).map_err(|e| e.to_string())?;
     let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
     let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| e.to_string())?;
     let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
@@ -195,7 +198,7 @@ pub fn ensure_web_cert(state: &Path) -> Result<(PathBuf, PathBuf), String> {
 pub fn ensure_client_id(state: &Path) -> Result<String, String> {
     fs::create_dir_all(state).map_err(|e| e.to_string())?;
     let path = state.join("id");
-    if let Ok(text) = fs::read_to_string(&path) {
+    if let Ok(text) = read_owned_to_string(&path) {
         let id = text.trim();
         if !id.is_empty() {
             return Ok(id.to_string());
@@ -231,10 +234,10 @@ pub fn save_client_bundle(
 }
 
 pub fn load_client_bundle(state: &Path) -> Result<ClientBundle, String> {
-    let id = fs::read_to_string(state.join("id")).map_err(|e| format!("client id: {e}"))?;
-    let server_id = fs::read_to_string(state.join("server_id"))
+    let id = read_owned_to_string(&state.join("id")).map_err(|e| format!("client id: {e}"))?;
+    let server_id = read_owned_to_string(&state.join("server_id"))
         .map_err(|_| "not paired yet; run `sinkd pair <host>`".to_string())?;
-    let secret_bytes = fs::read(state.join("secret")).map_err(|e| format!("secret: {e}"))?;
+    let secret_bytes = read_owned(&state.join("secret")).map_err(|e| format!("secret: {e}"))?;
     let secret: [u8; 32] = secret_bytes
         .try_into()
         .map_err(|_| "secret must be 32 bytes".to_string())?;
