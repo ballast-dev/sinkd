@@ -1,8 +1,10 @@
-//! Named regressions for the staged-sync gaps. These run against real processes.
+//! Edits are not lost, cut off, half listed, or held up. These run against real processes.
 
 use std::fs::{self, File};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use sinkd_client::HubClient;
 
 use crate::harness::{files, Hub, Options};
 
@@ -20,9 +22,9 @@ fn live_bodies(root: &std::path::Path) -> String {
         .join("\n")
 }
 
-/// Gap 1: a failed pull must not drop a local edit that was moved aside.
+/// A failed pull must not drop a local edit that was moved aside.
 #[test]
-fn gap1_failed_pull_keeps_local_edit() {
+fn failed_pull_keeps_local_edit() {
     let mut hub = Hub::start();
     let mut alice = hub.client("alice", "~/sync");
     hub.start_clients(&mut [&mut alice]);
@@ -51,9 +53,9 @@ fn gap1_failed_pull_keeps_local_edit() {
     );
 }
 
-/// Gap 2: a later push must not delete a file another device just added.
+/// A later push must not delete a file another device just added.
 #[test]
-fn gap2_later_push_keeps_the_other_devices_file() {
+fn later_push_keeps_the_other_devices_file() {
     let hub = Hub::start();
     let mut alice = hub.client("alice", "~/sync");
     let mut bob = hub.client("bob", "~/sync");
@@ -84,9 +86,9 @@ fn gap2_later_push_keeps_the_other_devices_file() {
     );
 }
 
-/// Gap 3: a save after the scan and before the pull must survive.
+/// A save after the scan and before the pull must survive.
 #[test]
-fn gap3_edit_during_pull_is_kept() {
+fn edit_during_pull_is_kept() {
     let hub = Hub::start();
     let mut alice = hub.client("alice", "~/sync");
     let mut bob = hub.client("bob", "~/sync");
@@ -114,9 +116,9 @@ fn gap3_edit_during_pull_is_kept() {
     );
 }
 
-/// Gap 4: a dropped transfer must not leave a cut-off live file.
+/// A dropped transfer must not leave a cut-off live file.
 #[test]
-fn gap4_cut_transfer_does_not_clobber_live_file() {
+fn cut_transfer_does_not_clobber_live_file() {
     let mut hub = Hub::start();
     let mut alice = hub.client("alice", "~/sync");
     hub.start_clients(&mut [&mut alice]);
@@ -128,7 +130,7 @@ fn gap4_cut_transfer_does_not_clobber_live_file() {
     bob.spawn_only();
     let live_path = bob.dir.join("big.bin");
     let full = 64 * 1024 * 1024;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let mut saw_transfer = false;
     while started.elapsed() < Duration::from_secs(15) {
         let live_len = fs::metadata(&live_path).map_or(0, |meta| meta.len());
@@ -179,9 +181,9 @@ fn partial_present(root: &std::path::Path) -> bool {
     false
 }
 
-/// Gap 5: pause must not skip the pull and still push.
+/// Pause must not skip the pull and still push.
 #[test]
-fn gap5_pause_does_not_push_over_hub() {
+fn pause_does_not_push_over_hub() {
     let hub = Hub::start();
     let mut alice = hub.client("alice", "~/sync");
     let mut bob = hub.client("bob", "~/sync");
@@ -206,45 +208,57 @@ fn gap5_pause_does_not_push_over_hub() {
     });
 }
 
-/// Gap 6: a listing taken during a push must not show a half-written folder.
+/// A listing taken during a push must not show a half-written folder.
 #[test]
-fn gap6_list_during_push_is_complete() {
+fn list_during_push_is_complete() {
+    const NEW: usize = 30;
     let hub = Hub::start();
     let mut alice = hub.client("alice", "~/sync");
     hub.start_clients(&mut [&mut alice]);
     alice.write("keep.txt", "keep\n");
     hub.wait("keep", &[&alice], || hub.has("keep.txt"));
     hub.settle(&[&alice]);
-    for i in 0..30 {
+    // A rescan between two writes would send the files in two pushes.
+    alice.pause_sync();
+    for i in 0..NEW {
         alice.write(&format!("n{i}.bin"), &"z".repeat(128 * 1024));
     }
-    let start = std::time::Instant::now();
-    let mut saw_partial = false;
-    while start.elapsed() < Duration::from_secs(8) {
-        let listing = hub.list_names();
-        if listing.iter().any(|name| name.starts_with('n'))
-            && listing.iter().filter(|name| name.starts_with('n')).count() < 30
-            && listing.iter().any(|name| name == "keep.txt")
-        {
-            saw_partial = true;
-            break;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let client = HubClient::open(Some(&alice.config), &alice.state, Some("127.0.0.1".into()))
+            .await
+            .unwrap();
+        let key = client.anchors().await.unwrap()[0].key.clone();
+        // How many of the new files one listing shows.
+        let listed = async || {
+            let listing = client.list(&key, "").await.unwrap();
+            let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+            let new = names.iter().filter(|name| name.starts_with('n')).count();
+            assert!(
+                names.contains(&"keep.txt") && (new == 0 || new == NEW),
+                "hub listed a folder halfway through a push: {names:?}\n{}",
+                hub.report(&[&alice])
+            );
+            new
+        };
+        assert_eq!(listed().await, 0, "pushed while paused");
+        alice.resume_sync();
+        let start = Instant::now();
+        while listed().await < NEW {
+            assert!(
+                start.elapsed() < Duration::from_secs(45),
+                "the push never showed up\n{}",
+                hub.report(&[&alice])
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        if hub.has("n29.bin") {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    hub.wait("all files", &[&alice], || hub.has("n29.bin"));
-    assert!(
-        !saw_partial,
-        "hub listed a folder halfway through a push\n{}",
-        hub.report(&[&alice])
-    );
+        let _ = client.close().await;
+    });
 }
 
-/// Gap 7: same-size edits in the same second must still sync.
+/// Same-size edits in the same second must still sync.
 #[test]
-fn gap7_same_size_same_second_edit_syncs() {
+fn same_size_same_second_edit_syncs() {
     let hub = Hub::start();
     let options = Options {
         rescan: 3600,
@@ -268,9 +282,9 @@ fn gap7_same_size_same_second_edit_syncs() {
     });
 }
 
-/// Gap 8: a slow scan on one folder must not stall another device.
+/// A slow scan on one folder must not stall another device.
 #[test]
-fn gap8_scan_does_not_block_other_devices() {
+fn scan_does_not_block_other_devices() {
     let hub = Hub::start();
     let mut alice = hub.client("alice", "~/one");
     let mut bob = hub.client("bob", "~/two");
@@ -280,7 +294,7 @@ fn gap8_scan_does_not_block_other_devices() {
     for i in 0..200 {
         alice.write(&format!("f{i}.txt"), "a\n");
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     bob.write("quick.txt", "bob\n");
     hub.wait("bob push while alice scans", &[&alice, &bob], || hub.has("quick.txt"));
     assert!(
@@ -290,9 +304,9 @@ fn gap8_scan_does_not_block_other_devices() {
     );
 }
 
-/// Gap 9: a write during a transfer must sync without waiting for the rescan.
+/// A write during a transfer must sync without waiting for the rescan.
 #[test]
-fn gap9_event_during_transfer_is_not_dropped() {
+fn event_during_transfer_is_not_dropped() {
     let hub = Hub::start();
     let options = Options {
         rescan: 3600,
@@ -305,7 +319,7 @@ fn gap9_event_during_transfer_is_not_dropped() {
     hub.settle(&[&alice]);
     alice.write("during.bin", &"d".repeat(32 * 1024 * 1024));
     let staged = hub.sync.join("tony/sync/.sinkd/stage/during.bin");
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while !staged.exists() && started.elapsed() < Duration::from_secs(10) {
         thread::sleep(Duration::from_millis(20));
     }

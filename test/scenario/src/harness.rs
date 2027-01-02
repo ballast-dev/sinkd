@@ -452,19 +452,6 @@ impl Hub {
     pub fn has(&self, name: &str) -> bool {
         self.text(name).is_some()
     }
-
-    /// File names currently stored on the hub, ignoring metadata under `.sinkd`.
-    pub fn list_names(&self) -> Vec<String> {
-        files(&self.sync)
-            .into_keys()
-            .filter(|path| !path.split('/').any(|part| part == ".sinkd"))
-            .filter_map(|path| {
-                Path::new(&path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .collect()
-    }
 }
 
 pub struct Options {
@@ -550,12 +537,44 @@ impl Client {
         self.signal("-CONT");
     }
 
+    /// Returns once the client is paused with no sync pass running. `sinkd
+    /// pause` comes back before the daemon acts on it, and a pass already
+    /// scanning finishes that scan before it holds, so a running pass is let go
+    /// and the pause tried again.
     pub fn pause_sync(&self) {
-        self.run(&["pause"]);
+        let start = Instant::now();
+        loop {
+            self.set_paused("pause", true);
+            let idle = self
+                .anchors()
+                .is_some_and(|rows| rows.iter().all(|row| row["stage"].is_null()));
+            if idle {
+                return;
+            }
+            assert!(
+                start.elapsed() <= LIMIT,
+                "{} never paused between passes",
+                self.name
+            );
+            self.resume_sync();
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn resume_sync(&self) {
-        self.run(&["resume"]);
+        self.set_paused("resume", false);
+    }
+
+    fn set_paused(&self, command: &str, paused: bool) {
+        self.run(&[command]);
+        let start = Instant::now();
+        while self
+            .status()
+            .is_none_or(|status| status["paused"] != paused)
+        {
+            assert!(start.elapsed() <= LIMIT, "{} did not {command}", self.name);
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn signal(&self, signal: &str) {
@@ -588,11 +607,14 @@ impl Client {
             .sum()
     }
 
+    fn status(&self) -> Option<serde_json::Value> {
+        let line = sinkd_client::status_running(&self.run).ok()?;
+        serde_json::from_str(&line).ok()
+    }
+
     /// The anchor rows of `sinkd status`, once the client answers.
     fn anchors(&self) -> Option<Vec<serde_json::Value>> {
-        let line = sinkd_client::status_running(&self.run).ok()?;
-        let status: serde_json::Value = serde_json::from_str(&line).ok()?;
-        status["anchors"]
+        self.status()?["anchors"]
             .as_array()
             .filter(|rows| !rows.is_empty())
             .cloned()
