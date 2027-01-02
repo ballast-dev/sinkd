@@ -19,12 +19,12 @@ pub use clock::{BootClock, Clock, FrozenClock};
 pub use entry::{entry_from_path as entry_from_path_for_sim, hash_bytes, hash_file, Entry, Kind};
 pub use hub::HubStore;
 pub use jobs::{Cancel, Opts, Stats, TransferSide};
-pub use journal::CommitJournal;
+pub use journal::{CommitJournal, CommitOp};
 pub use index::{index_path, scan, Index, ScanReport, StatKey};
 pub use journal::{EditJournal, EditStamp};
 pub use path::{safe_rel, write_through_symlink};
 pub use plan::{case_shadow, plan, Action, PlanItem, Side};
-pub use transfer::{get, hub_transfer, prepare_hub_stage, seed_delta, transfer};
+pub use transfer::{get, hub_transfer, seed_delta, transfer};
 
 /// Production probe. The simulator replaces this to inject faults.
 pub trait Probe {
@@ -37,10 +37,15 @@ pub struct SilentProbe;
 
 impl Probe for SilentProbe {}
 
+/// The hub's answer while it is still working. Not a failure: ask again.
+pub const HUB_BUSY: &str = "hub busy";
+
 /// Byte movement and hub RPCs. Production uses Zenoh and reflect; the simulator copies files.
 pub trait Link {
     fn tree(&mut self, name: &str, known_head: u64) -> Result<TreeReply, String>;
-    fn pull(&mut self, name: &str, paths: &[String], dest: &std::path::Path) -> Result<(), String>;
+    /// `true` when something disappeared from the hub during the transfer.
+    fn pull(&mut self, name: &str, paths: &[String], dest: &std::path::Path)
+        -> Result<bool, String>;
     fn push(
         &mut self,
         name: &str,

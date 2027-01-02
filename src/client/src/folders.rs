@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use sinkd_core::{client_config_path, expand, load_client_draft, save_client_draft, AnchorDraft};
+use sinkd_core::{
+    client_config_path, expand, load_client_draft, printable, save_client_draft, AnchorDraft,
+};
 
 use crate::hub::HubClient;
 
@@ -14,7 +16,7 @@ pub fn list_folders(config: Option<&Path>, state: &Path) -> Result<(), String> {
         println!("  (none)");
     }
     for anchor in &draft.anchors {
-        println!("  {}", anchor.path);
+        println!("  {}", printable(&anchor.path));
     }
     let conflicts = count_conflicts();
     if conflicts > 0 {
@@ -28,10 +30,10 @@ pub fn list_folders(config: Option<&Path>, state: &Path) -> Result<(), String> {
                 println!("  (none)");
             }
             for anchor in anchors {
-                println!("  {}", anchor.path);
+                println!("  {}", printable(&anchor.path));
             }
         }
-        Err(error) => println!("hub: {error}"),
+        Err(error) => println!("hub: {}", printable(&error)),
     }
     Ok(())
 }
@@ -53,13 +55,18 @@ pub fn add_folder(
         return Err(format!("{typed} is already synced on this device"));
     }
     refuse_overlap(&draft.anchors, &typed)?;
+    // The user is checked at pairing; this only asks whether the folder has a hub name.
+    sinkd_core::anchor_key("user", &sinkd_core::clean_typed(&typed))?;
     let expanded = expand(&typed);
     std::fs::create_dir_all(&expanded).map_err(|e| format!("{}: {e}", expanded.display()))?;
     if expanded
         .read_dir()
         .is_ok_and(|mut dir| dir.next().is_some())
     {
-        eprintln!("{typed} already has files; sinkd will merge and save conflicts in ~/sinkd/_conflicts_/");
+        eprintln!(
+            "{} already has files; sinkd will merge and save conflicts in ~/sinkd/_conflicts_/",
+            printable(&typed)
+        );
     }
     let ignore = if typed == "~/sinkd" {
         vec!["/_conflicts_/".into()]
@@ -73,7 +80,7 @@ pub fn add_folder(
     save_client_draft(&path, &draft)?;
     let _ = state;
     reload_if_running(runtime);
-    println!("syncing {typed}");
+    println!("syncing {}", printable(&typed));
     Ok(())
 }
 
@@ -101,14 +108,14 @@ pub fn remove_folder(
         result
     })?;
     reload_if_running(runtime);
-    println!("stopped {typed}");
+    println!("stopped {}", printable(&typed));
     Ok(())
 }
 
 pub fn ensure_default_anchor(config: Option<&Path>) -> Result<(), String> {
     let path = config_path(config);
     if path.exists() {
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let text = sinkd_core::read_owned_to_string(&path).map_err(|e| e.to_string())?;
         if text.contains("anchors") {
             return Ok(());
         }

@@ -10,10 +10,10 @@ use notify::{EventKind, RecursiveMode};
 use notify_debouncer_full::new_debouncer;
 use sinkd_core::ClientSettings;
 use sinkd_core::{
-    anchor_key, expand, hostname, load_client_bundle, load_client, open_session, serve, socket_path,
+    anchor_key, clean_typed, expand, hostname, load_client_bundle, load_client, open_session, serve, socket_path,
     user_name, ClientOverrides, Role, Watch,
 };
-use sinkd_engine::{BootClock, ClientPass};
+use sinkd_engine::{index_path, BootClock, ClientPass, HUB_BUSY};
 use sinkd_proto::{decode, events_selector, rpc_key, Body, HeadEvent, Reply, Request, WatchAnchor, VERSION};
 use tokio::sync::watch;
 
@@ -47,7 +47,7 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    let mut watches = prepare(&settings.watches, &settings.config_file)?;
+    let mut watches = prepare(&settings.watches, &settings.state_dir, &settings.config_file)?;
     for watch in &watches {
         debouncer
             .watch(&watch.path, RecursiveMode::Recursive)
@@ -189,9 +189,9 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                                     }
                                     let watches =
                                         watches_lock.lock().map_or_default(|g| g.clone());
-                                    if let Some(watch) = watches.iter().find(|w| {
-                                        anchor_key(&paired_user(), &w.typed) == event.anchor_key
-                                    }) {
+                                    if let Some(watch) =
+                                        watches.iter().find(|w| key_of(w) == event.anchor_key)
+                                    {
                                         log::debug!("event {} head {}", event.anchor_key, event.head);
                                         mark_one(&dirties, &key_of(watch));
                                     }
@@ -241,7 +241,9 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                     pair_port: Some(settings.pair_port),
                     ..ClientOverrides::default()
                 })
-                .and_then(|next| prepare(&next.watches, &next.config_file))
+                .and_then(|next| {
+                    prepare(&next.watches, &settings.state_dir, &next.config_file)
+                })
                 {
                     Ok(next) => {
                         for watch in &next {
@@ -438,7 +440,11 @@ pub(crate) async fn folder_worker(
                 }
             }
             Err(e) => {
-                log::warn!("{}: {e}", watch.path.display());
+                if e == HUB_BUSY {
+                    log::info!("{}: waiting, {e}", watch.path.display());
+                } else {
+                    log::warn!("{}: {e}", watch.path.display());
+                }
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 delay = (delay.saturating_mul(2)).min(30);
                 retry = true;
@@ -452,7 +458,7 @@ pub(crate) fn note_offline(settings: &ClientSettings, watch: &Watch) -> Result<(
         root: watch.path.clone(),
         state: settings.state_dir.clone(),
         anchor_key: key_of(watch),
-        name: watch.typed.clone(),
+        name: clean_typed(&watch.typed),
         rules: sinkd_core::Rules::load(&watch.path, &watch.ignore),
         conflicts: expand("~/sinkd/_conflicts_"),
         host: hostname(),
@@ -483,12 +489,15 @@ pub(crate) fn watch_for(watches: &[Watch], path: &Path) -> Option<Watch> {
 }
 
 pub(crate) fn set_paired_user(state: &Path) {
-    let user = std::fs::read_to_string(state.join("user"))
+    let _ = PAIRED_USER.set(user_of(state));
+}
+
+pub(crate) fn user_of(state: &Path) -> String {
+    std::fs::read_to_string(state.join("user"))
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
-        .unwrap_or_else(user_name);
-    let _ = PAIRED_USER.set(user);
+        .unwrap_or_else(user_name)
 }
 
 pub(crate) fn paired_user() -> String {
@@ -497,8 +506,9 @@ pub(crate) fn paired_user() -> String {
 
 pub(crate) static PAIRED_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// `prepare` refuses a watch whose name has no key, so a running watch always has one.
 pub(crate) fn key_of(watch: &Watch) -> String {
-    anchor_key(&paired_user(), &watch.typed)
+    anchor_key(&paired_user(), &clean_typed(&watch.typed)).unwrap_or_default()
 }
 
 pub(crate) async fn sync_anchor(
@@ -521,8 +531,14 @@ pub(crate) async fn sync_anchor(
         session, rpc, settings, client_id, secret, watch, live, paused, displaced,
     )
     .await;
-    live.passed(&key, result.as_ref().err().map(String::as_str));
-    result
+    match &result {
+        // The pass synced the rest, so this is shown without retrying.
+        Ok(unreadable) => live.passed(&key, unreadable.as_deref()),
+        // Still waiting on the hub, so the row keeps its stage.
+        Err(error) if error == HUB_BUSY => {}
+        Err(error) => live.passed(&key, Some(error)),
+    }
+    result.map(drop)
 }
 
 pub(crate) async fn run_pass(
@@ -535,7 +551,7 @@ pub(crate) async fn run_pass(
     live: &Arc<status::Live>,
     paused: &Arc<AtomicBool>,
     displaced: &mut Vec<sinkd_engine::Displaced>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let key = key_of(watch);
     let link = ZenohLink {
         session: session.clone(),
@@ -551,7 +567,7 @@ pub(crate) async fn run_pass(
         root: watch.path.clone(),
         state: settings.state_dir.clone(),
         anchor_key: key.clone(),
-        name: watch.typed.clone(),
+        name: clean_typed(&watch.typed),
         rules: sinkd_core::Rules::load(&watch.path, &watch.ignore),
         conflicts: expand("~/sinkd/_conflicts_"),
         host: hostname(),
@@ -574,6 +590,10 @@ pub(crate) async fn run_pass(
                 if !report.churn.is_empty() {
                     log::warn!("churning files: {}", report.churn.join(","));
                 }
+                if let Some(message) = &report.unreadable {
+                    log::warn!("{message}");
+                }
+                report.unreadable
             });
         (result, held)
     })
@@ -596,10 +616,29 @@ impl sinkd_engine::Probe for PauseProbe {
 }
 
 
-pub(crate) fn prepare(watches: &[Watch], config: &Path) -> Result<Vec<Watch>, String> {
+/// A folder is created only before its first sync. One that synced and is gone
+/// stays gone: an empty stand-in would delete the hub copy.
+pub(crate) fn prepare(
+    watches: &[Watch],
+    state: &Path,
+    config: &Path,
+) -> Result<Vec<Watch>, String> {
     let mut out = Vec::new();
     for watch in watches {
-        std::fs::create_dir_all(&watch.path).map_err(|e| anchor_io_err(&watch.path, e, config))?;
+        let key = anchor_key(&paired_user(), &clean_typed(&watch.typed))
+            .map_err(|e| anchor_setup_err(&watch.path, e, config))?;
+        if index_path(state, &key).try_exists().unwrap_or(true) {
+            if !watch.path.is_dir() {
+                return Err(anchor_setup_err(
+                    &watch.path,
+                    "the folder synced before and is missing now; restore it, or `sinkd rm` and `sinkd add` it",
+                    config,
+                ));
+            }
+        } else {
+            std::fs::create_dir_all(&watch.path)
+                .map_err(|e| anchor_io_err(&watch.path, e, config))?;
+        }
         let path = watch
             .path
             .canonicalize()
@@ -644,7 +683,7 @@ pub(crate) async fn report_watch(
     let anchors = watches
         .iter()
         .map(|watch| WatchAnchor {
-            name: watch.typed.clone(),
+            name: clean_typed(&watch.typed),
             path: watch.path.display().to_string(),
         })
         .collect();
@@ -692,3 +731,57 @@ pub fn status_running(runtime: &Path) -> Result<String, String> {
     }
 }
 
+#[cfg(test)]
+mod hub_name_test {
+    use std::path::PathBuf;
+
+    use sinkd_core::Watch;
+
+    use super::{key_of, paired_user};
+
+    #[test]
+    fn dot_segments_are_resolved_before_the_hub_sees_them() {
+        let key = |typed: &str| {
+            key_of(&Watch {
+                path: PathBuf::from("/unused"),
+                typed: typed.into(),
+                ignore: Vec::new(),
+            })
+        };
+        let user = paired_user();
+        assert_eq!(key("~/a/../b"), format!("{user}/b"));
+        assert_eq!(key("~/./a//b/"), format!("{user}/a/b"));
+        assert_eq!(key("/srv/x/../y"), format!("{user}/abs/srv/y"));
+        let above = std::path::Path::new(&std::env::var("HOME").unwrap())
+            .parent()
+            .unwrap()
+            .join("other");
+        assert_eq!(key("~/../other"), format!("{user}/abs{}", above.display()));
+    }
+}
+
+#[cfg(test)]
+mod prepare_test {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_synced_before_is_not_recreated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let watch = Watch {
+            path: tmp.path().join("notes"),
+            typed: "/notes".into(),
+            ignore: Vec::new(),
+        };
+        let watches = std::slice::from_ref(&watch);
+        prepare(watches, &state, Path::new("client.toml")).unwrap();
+        assert!(watch.path.is_dir());
+
+        let index = index_path(&state, &key_of(&watch));
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(index, []).unwrap();
+        std::fs::remove_dir(&watch.path).unwrap();
+        assert!(prepare(watches, &state, Path::new("client.toml")).is_err());
+        assert!(!watch.path.exists());
+    }
+}

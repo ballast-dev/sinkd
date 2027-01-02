@@ -21,11 +21,8 @@ pub struct EditJournal {
 }
 
 impl EditJournal {
-    pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        postcard::from_bytes(&bytes).unwrap_or_default()
+    pub fn load(path: &Path) -> Result<Self, String> {
+        crate::index::load_state(path)
     }
 
     pub fn store(&self, path: &Path) -> Result<(), String> {
@@ -92,9 +89,9 @@ pub struct CommitOp {
 }
 
 impl CommitJournal {
-    pub fn load(path: &Path) -> Option<Self> {
-        let bytes = fs::read(path).ok()?;
-        postcard::from_bytes(&bytes).ok()
+    pub fn load(path: &Path) -> Result<Option<Self>, String> {
+        let journal: Self = crate::index::load_state(path)?;
+        Ok((!journal.anchor_key.is_empty()).then_some(journal))
     }
 
     pub fn store(&self, path: &Path) -> Result<(), String> {
@@ -161,8 +158,8 @@ mod tests {
             }],
         };
         journal.store(&path).unwrap();
-        assert_eq!(CommitJournal::load(&path).unwrap(), journal);
+        assert_eq!(CommitJournal::load(&path).unwrap(), Some(journal));
         CommitJournal::clear(&path);
-        assert!(CommitJournal::load(&path).is_none());
+        assert!(CommitJournal::load(&path).unwrap().is_none());
     }
 }

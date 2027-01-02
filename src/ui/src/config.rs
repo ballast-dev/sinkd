@@ -42,35 +42,39 @@ pub fn ui_path() -> PathBuf {
 }
 
 /// Vim-style keyboard navigation in the file browser.
-pub fn load_vim() -> bool {
-    read_ui().vim.unwrap_or(false)
+pub fn load_vim() -> Result<bool, String> {
+    Ok(read_ui()?.vim.unwrap_or(false))
 }
 
-pub fn save_vim(on: bool) {
-    let mut ui = read_ui();
+/// Leaves a file it cannot read as it is.
+pub fn save_vim(on: bool) -> Result<(), String> {
+    let mut ui = read_ui()?;
     ui.vim = Some(on);
-    write_ui(&ui);
+    write_ui(&ui)
 }
 
 pub fn ignore_list(text: &str) -> Vec<String> {
     split_ignore(text)
 }
 
-fn read_ui() -> Ui {
-    let Ok(text) = fs::read_to_string(ui_path()) else {
-        return Ui::default();
-    };
-    toml::from_str(&text).unwrap_or_default()
+fn read_ui() -> Result<Ui, String> {
+    let path = ui_path();
+    let failed = |e: String| format!("{}: {e}", path.display());
+    match sinkd_core::read_owned_to_string(&path) {
+        Ok(text) => toml::from_str(&text).map_err(|e| failed(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ui::default()),
+        Err(e) => Err(failed(e.to_string())),
+    }
 }
 
-fn write_ui(ui: &Ui) {
+fn write_ui(ui: &Ui) -> Result<(), String> {
     let path = ui_path();
+    let failed = |e: String| format!("{}: {e}", path.display());
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| failed(e.to_string()))?;
     }
-    if let Ok(text) = toml::to_string_pretty(ui) {
-        let _ = fs::write(path, text);
-    }
+    let text = toml::to_string_pretty(ui).map_err(|e| failed(e.to_string()))?;
+    fs::write(&path, text).map_err(|e| failed(e.to_string()))
 }
 
 pub fn path() -> PathBuf {
@@ -213,6 +217,19 @@ fn port(text: &str) -> Result<Option<u16>, String> {
 mod tests {
     use super::*;
     use sinkd_core::{parse_client_draft, render_client_draft};
+
+    #[test]
+    fn a_broken_ui_file_is_reported_and_kept() {
+        let home = std::env::temp_dir().join(format!("sinkd-ui-prefs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        std::env::set_var("XDG_CONFIG_HOME", &home);
+        fs::create_dir_all(ui_path().parent().unwrap()).unwrap();
+        fs::write(ui_path(), "vim = maybe\n").unwrap();
+        assert!(load_vim().is_err());
+        assert!(save_vim(true).is_err());
+        assert_eq!(fs::read_to_string(ui_path()).unwrap(), "vim = maybe\n");
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn string_anchors_and_tables_round_trip() {

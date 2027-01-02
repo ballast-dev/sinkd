@@ -332,3 +332,31 @@ fn event_during_transfer_is_not_dropped() {
     hub.wait("late event", &[&alice], || hub.has("late.txt"));
 }
 
+/// A first scan longer than one request waits is not shown as a failure.
+#[test]
+fn a_slow_first_scan_is_waited_out() {
+    let hub = Hub::start();
+    let hold = hub.dir("srv-state").join("scan-hold");
+    fs::write(&hold, "tony/sync 30000\n").unwrap();
+    let mut alice = hub.client("alice", "~/sync");
+    alice.write("a.txt", "a\n");
+    alice.spawn();
+    let started = std::time::Instant::now();
+    while !hub.has("a.txt") {
+        let rows = alice.anchors().unwrap_or_default();
+        assert!(
+            rows.iter().all(|row| row["error"] != "hub busy"),
+            "{}",
+            hub.report(&[&alice])
+        );
+        if started.elapsed() > Duration::from_secs(5) {
+            let _ = fs::remove_file(&hold);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "{}",
+            hub.report(&[&alice])
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}

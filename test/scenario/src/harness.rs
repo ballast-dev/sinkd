@@ -224,6 +224,16 @@ impl Hub {
         self.server = None;
     }
 
+    /// What the hub has printed so far.
+    pub fn output(&self) -> String {
+        read(&self.log)
+    }
+
+    /// A raw connection to the file byte port.
+    pub fn data_socket(&self) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", self.data)).expect("data port")
+    }
+
     /// Freezes the hub process mid-transfer.
     pub fn freeze(&self) {
         self.hub_signal("-STOP");
@@ -483,13 +493,13 @@ pub struct Client {
     pub state: PathBuf,
     run: PathBuf,
     xdg_config: PathBuf,
-    log: PathBuf,
+    pub log: PathBuf,
     rescan: u64,
     child: Option<Stop>,
 }
 
 impl Client {
-    fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         let mut command = Command::new(bin("sinkd"));
         command
             .arg("--config")
@@ -509,7 +519,7 @@ impl Client {
         command
     }
 
-    fn spawn(&mut self) {
+    pub fn spawn(&mut self) {
         self.spawn_only();
     }
 
@@ -613,7 +623,7 @@ impl Client {
     }
 
     /// The anchor rows of `sinkd status`, once the client answers.
-    fn anchors(&self) -> Option<Vec<serde_json::Value>> {
+    pub fn anchors(&self) -> Option<Vec<serde_json::Value>> {
         self.status()?["anchors"]
             .as_array()
             .filter(|rows| !rows.is_empty())

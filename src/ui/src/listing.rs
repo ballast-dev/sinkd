@@ -211,7 +211,8 @@ pub fn size_text(bytes: u64) -> String {
     const UNIT: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < 3 {
+    // Shown to one decimal, so 1023.96 would read "1024.0".
+    while (value * 10.0).round() >= 10_240.0 && unit < 3 {
         value /= 1024.0;
         unit += 1;
     }
@@ -262,6 +263,13 @@ mod tests {
         assert_eq!(parent("photos"), Some(""));
         assert_eq!(parent("photos/a"), Some("photos"));
         assert_eq!(stamp(1_700_000_000), "2023-11-14 22:13");
+    }
+
+    #[test]
+    fn a_size_that_rounds_up_moves_to_the_next_unit() {
+        assert_eq!(size_text(1023), "1023 B");
+        assert_eq!(size_text(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(size_text(1024 * 1024 * 1024 - 1), "1.0 GB");
     }
 
     #[test]

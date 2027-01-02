@@ -46,7 +46,7 @@ function bytes(n) {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let value = Number(n) || 0;
   let i = 0;
-  while (value >= 1024 && i < units.length - 1) {
+  while (Math.round(value) >= 1024 && i < units.length - 1) {
     value /= 1024;
     i += 1;
   }

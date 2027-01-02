@@ -69,7 +69,7 @@ impl Link for MemLink<'_> {
         )
     }
 
-    fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<(), String> {
+    fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<bool, String> {
         if self.cut {
             return Err("cut".into());
         }
@@ -77,7 +77,7 @@ impl Link for MemLink<'_> {
         for path in paths {
             copy_entry(&src.join(path), &dest.join(path))?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn push(&mut self, name: &str, changes: &[PushChange], src: &Path) -> Result<PushNeed, String> {
@@ -314,8 +314,10 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 world.pass(client, false);
             }
             4 => {
+                // A rebuilt hub: the folders and what it remembered about them.
                 let _ = fs::remove_dir_all(&world.hub_root);
                 fs::create_dir_all(&world.hub_root).unwrap();
+                let _ = fs::remove_dir_all(&world.store.state_dir);
                 world.head = 0;
                 world.id = format!("hub-{seed}-{step}");
                 world.pass(client, false);

@@ -11,6 +11,7 @@ use argon2::Argon2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::rootfs::read_owned_to_string;
 use crate::paths::{hex_decode, hex_encode, random_bytes};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -49,7 +50,8 @@ static TURN: Mutex<()> = Mutex::new(());
 #[must_use]
 pub fn normalize_user(name: &str) -> Option<String> {
     let user = name.trim().to_ascii_lowercase();
-    if user.is_empty() || user == "share" || user.len() > 32 {
+    // The name is also the user's directory on the hub.
+    if matches!(user.as_str(), "" | "." | ".." | ".sinkd" | "share") || user.len() > 32 {
         return None;
     }
     if !user
@@ -78,7 +80,7 @@ pub fn load_devices(state: &Path) -> Result<HashMap<String, Device>, String> {
     if !path.exists() {
         return Ok(HashMap::new());
     }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = read_owned_to_string(&path).map_err(|e| e.to_string())?;
     let store: DeviceStore = toml::from_str(&text).map_err(|e| e.to_string())?;
     Ok(store
         .devices
@@ -105,7 +107,7 @@ pub fn admin_user_path(state: &Path) -> PathBuf {
 /// Administrator username, once one has been chosen.
 #[must_use]
 pub fn admin_user(state: &Path) -> Option<String> {
-    let text = fs::read_to_string(admin_user_path(state)).ok()?;
+    let text = read_owned_to_string(&admin_user_path(state)).ok()?;
     let user = text.trim().to_ascii_lowercase();
     if user.is_empty() {
         None
@@ -132,7 +134,7 @@ pub fn admin_needs_claim(state: &Path) -> bool {
 }
 
 pub fn admin_matches(state: &Path, password: &str) -> bool {
-    let Ok(stored) = fs::read_to_string(admin_path(state)) else {
+    let Ok(stored) = read_owned_to_string(&admin_path(state)) else {
         return false;
     };
     verify(stored.trim(), password)
@@ -316,7 +318,7 @@ fn read_accounts(state: &Path) -> Result<AccountStore, String> {
             accounts: Vec::new(),
         });
     }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = read_owned_to_string(&path).map_err(|e| e.to_string())?;
     toml::from_str(&text).map_err(|e| e.to_string())
 }
 
@@ -392,6 +394,13 @@ mod tests {
         assert!(!user_matches(dir.path(), "tony", "wrong-password"));
         assert!(!user_matches(dir.path(), "missing", "password1"));
         assert!(!account_exists(dir.path(), "missing"));
+    }
+
+    #[test]
+    fn names_that_are_not_folders_are_refused() {
+        for name in [".", "..", ".sinkd"] {
+            assert!(normalize_user(name).is_none(), "{name}");
+        }
     }
 
     #[test]

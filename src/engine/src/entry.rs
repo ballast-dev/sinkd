@@ -1,11 +1,12 @@
 //! One indexed path: kind, content hash, size, and executable bit.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sinkd_core::{FileKind, Root};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -72,7 +73,10 @@ pub fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 pub fn hash_file(path: &Path) -> io::Result<([u8; 32], u64)> {
-    let mut file = File::open(path)?;
+    hash_reader(File::open(path)?)
+}
+
+fn hash_reader(mut file: impl Read) -> io::Result<([u8; 32], u64)> {
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     let mut size = 0_u64;
@@ -88,35 +92,37 @@ pub fn hash_file(path: &Path) -> io::Result<([u8; 32], u64)> {
 }
 
 pub fn entry_from_path(path: &Path) -> io::Result<Entry> {
-    let meta = fs::symlink_metadata(path)?;
-    let exec = is_exec(&meta);
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(path)?;
-        return Ok(Entry::symlink(target.to_string_lossy().into_owned()));
-    }
-    if meta.is_dir() {
-        return Ok(Entry::dir());
-    }
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported file type",
-        ));
-    }
-    let (hash, size) = hash_file(path)?;
-    Ok(Entry::file(hash, size, exec))
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    entry_at(&Root::open(parent)?, name)
 }
 
-fn is_exec(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        false
+/// The entry at `rel` below `root`. No link on the way is followed.
+pub(crate) fn entry_at(root: &Root, rel: impl AsRef<Path>) -> io::Result<Entry> {
+    let rel = rel.as_ref();
+    let meta = root.metadata(rel)?;
+    match meta.kind {
+        FileKind::Symlink => {
+            let target = root.read_link(rel)?.into_string().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "the link target is not UTF-8")
+            })?;
+            Ok(Entry::symlink(target))
+        }
+        FileKind::Dir => Ok(Entry::dir()),
+        FileKind::File => {
+            let (hash, size) = hash_reader(root.open_file(rel)?)?;
+            Ok(Entry::file(hash, size, meta.mode & 0o111 != 0))
+        }
+        FileKind::Other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported file type",
+        )),
     }
 }
 

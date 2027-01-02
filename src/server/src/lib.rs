@@ -10,18 +10,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sinkd_core::{
     admit_user, anchor_key, atomic_write, ensure_server_identity, fingerprint_sha256, issue_client,
-    issue_device, load_peers, open_session, random_bytes, secrets_eq, serve, socket_path, Role,
-    Rules, ServerSettings,
+    issue_device, load_peers, open_session, printable, random_bytes, secrets_eq, serve, socket_path, Role,
+    Root, Rules, ServerSettings,
 };
-use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange};
+use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange, HUB_BUSY};
 use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, Change, EntryInfo, HeadEvent,
-    Reply, Request, TreeFile, WatchAnchor, WireEntry, VERSION,
+    Reply, Request, TreeFile, WatchAnchor, WireEntry, MAX_ENTRIES, MAX_REQUEST, VERSION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::time::timeout;
+
+/// Control requests answered at once.
+const MAX_REQUESTS: usize = 64;
+
+/// How long a tree request waits for a folder scan. Under the client's own
+/// request timeout, so the client hears that the hub is still busy.
+const TREE_WAIT: Duration = Duration::from_secs(20);
+
+/// File byte connections open at once, with or without a token yet.
+const MAX_TRANSFERS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AnchorStore {
@@ -162,7 +172,9 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
     std::fs::create_dir_all(&settings.sync_root).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&settings.state_dir).map_err(|e| e.to_string())?;
     let identity = ensure_server_identity(&settings.state_dir)?;
-    let cert_file = std::fs::File::open(&identity.cert_pem).map_err(|e| e.to_string())?;
+    let cert_file = sinkd_core::check_owned_links(&identity.cert_pem)
+        .and_then(|()| std::fs::File::open(&identity.cert_pem))
+        .map_err(|e| e.to_string())?;
     let cert_der = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_file))
         .next()
         .ok_or_else(|| "server cert is empty".to_string())?
@@ -274,6 +286,8 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    let requests = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let transfers = Arc::new(Semaphore::new(MAX_TRANSFERS));
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -308,11 +322,16 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
             }
             accepted = data_listener.accept() => {
                 if let Ok((sock, addr)) = accepted {
+                    let Ok(slot) = Arc::clone(&transfers).try_acquire_owned() else {
+                        log::warn!("data {addr}: too many connections");
+                        continue;
+                    };
                     log::debug!("data {addr}: connected");
                     let hub = Arc::clone(&hub);
                     let session = session.clone();
                     let server_id = identity.id.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
                         if let Err(e) = handle_data(sock, &hub, &session, &server_id).await {
                             log::warn!("data {addr}: {e}");
                         }
@@ -326,9 +345,10 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
                 let data_port = settings.data_port;
                 let session = session.clone();
                 let server_id = identity.id.clone();
+                let requests = Arc::clone(&requests);
                 tokio::spawn(async move {
                     let payload = query.payload().cloned();
-                    let reply = answer(&hub, data_port, payload.as_ref()).await;
+                    let reply = admit(&requests, &hub, data_port, payload.as_ref()).await;
                     if let Reply::Committed { head } = &reply {
                         if let Some(payload) = payload.as_ref() {
                             if let Ok(request) = decode::<Request>(&payload.to_bytes()) {
@@ -380,9 +400,11 @@ async fn handle_pair(
             u32::from_be_bytes(random_bytes::<4>()?) % 1_000_000
         ),
     };
-    eprintln!("pair code {code} for user {}", user.trim());
+    eprintln!("pair code {code} for user {}", printable(user.trim()));
     sd_status(&format!("pair code {code}"));
-    let _ = sinkd_core::write_pair_code(state, &code);
+    if let Err(e) = sinkd_core::write_pair_code(state, &code) {
+        log::warn!("pair code file: {e}");
+    }
     let _clear = ClearStatus;
     write_frame(&mut sock, b"ready").await?;
     let typed = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
@@ -437,8 +459,12 @@ async fn handle_pair(
 
 fn pair_acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cert_file = std::fs::File::open(cert).map_err(|e| e.to_string())?;
-    let key_file = std::fs::File::open(key).map_err(|e| e.to_string())?;
+    let cert_file = sinkd_core::check_owned_links(cert)
+        .and_then(|()| std::fs::File::open(cert))
+        .map_err(|e| e.to_string())?;
+    let key_file = sinkd_core::check_owned_links(key)
+        .and_then(|()| std::fs::File::open(key))
+        .map_err(|e| e.to_string())?;
     let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_file))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -485,12 +511,46 @@ where
     Ok(())
 }
 
+/// [`answer`] while a request slot is free.
+async fn admit(
+    slots: &Semaphore,
+    hub: &SharedHub,
+    data_port: u16,
+    payload: Option<&zenoh::bytes::ZBytes>,
+) -> Reply {
+    let Ok(_slot) = slots.try_acquire() else {
+        return Reply::Failed {
+            message: HUB_BUSY.into(),
+        };
+    };
+    answer(hub, data_port, payload).await
+}
+
+/// How many changes, paths, or folders a request names.
+fn entries(body: &Body) -> usize {
+    match body {
+        Body::Push { changes, .. } => changes.len(),
+        Body::Pull { paths, .. } | Body::Commit { paths, .. } => paths.len(),
+        Body::Watch { anchors, .. } => anchors.len(),
+        Body::Tree { .. }
+        | Body::Anchors
+        | Body::List { .. }
+        | Body::Get { .. }
+        | Body::Drop { .. } => 0,
+    }
+}
+
 async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::ZBytes>) -> Reply {
     let Some(payload) = payload else {
         return Reply::Failed {
             message: "empty query".into(),
         };
     };
+    if payload.len() > MAX_REQUEST {
+        return Reply::Failed {
+            message: format!("request over {MAX_REQUEST} bytes"),
+        };
+    }
     let request: Request = match decode(&payload.to_bytes()) {
         Ok(request) => request,
         Err(e) => return Reply::Failed { message: e },
@@ -498,6 +558,11 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
     if request.version != VERSION {
         return Reply::Failed {
             message: "protocol version mismatch".into(),
+        };
+    }
+    if entries(&request.body) > MAX_ENTRIES {
+        return Reply::Failed {
+            message: format!("one request may name at most {MAX_ENTRIES} files"),
         };
     }
     // `Body` carries no secret, token, or key.
@@ -586,7 +651,7 @@ async fn open_transfer(
         let mut locked = hub.lock().await;
         auth(&mut locked, request).map_err(|message| Reply::Failed { message })?
     };
-    let key = anchor_key(&user, name);
+    let key = anchor_key(&user, name).map_err(|message| Reply::Failed { message })?;
     ensure_anchor(hub, &key, name, &user, false)
         .await
         .map_err(|message| Reply::Failed { message })?;
@@ -604,12 +669,10 @@ async fn open_transfer(
     };
     let head = anchor.generation;
     let dir = locked.sync_root.join(&key);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Err(Reply::Failed {
-            message: e.to_string(),
-        });
-    }
     let store = HubStore::new(locked.sync_root.clone(), locked.state_dir.clone());
+    if let Err(message) = store.ensure_folder(&key) {
+        return Err(Reply::Failed { message });
+    }
     let engine_changes: Vec<PushChange> = changes.iter().map(engine_change).collect();
     let need = if client_sends {
         store.needed(&key, &engine_changes)
@@ -684,6 +747,11 @@ async fn commit(hub: &SharedHub, request: &Request, token: [u8; 16], paths: &[St
         .collect();
     let (lock, head, store) = {
         let locked = hub.lock().await;
+        if let Some(path) = replaces_anchor(&locked, &permit.anchor_key, &selected) {
+            return Reply::Failed {
+                message: format!("{path} holds a folder that syncs on its own"),
+            };
+        }
         let Some(anchor) = locked.anchors.get(&permit.anchor_key) else {
             return Reply::Failed {
                 message: "missing anchor".into(),
@@ -710,6 +778,28 @@ async fn commit(hub: &SharedHub, request: &Request, token: [u8; 16], paths: &[St
         Ok(CommitReply::Rejected { paths }) => Reply::Rejected { paths },
         Err(message) => Reply::Failed { message },
     }
+}
+
+/// A change that would put a file or link where another synced folder, or the
+/// way to one, is. Publishing it would remove that folder or lead out of it.
+fn replaces_anchor(hub: &Hub, anchor_key: &str, changes: &[PushChange]) -> Option<String> {
+    changes
+        .iter()
+        .filter(|change| {
+            change
+                .new
+                .as_ref()
+                .is_some_and(|entry| entry.kind != sinkd_engine::Kind::Dir)
+        })
+        .find(|change| {
+            let full = format!("{anchor_key}/{}", change.path);
+            hub.anchors.keys().any(|other| {
+                other
+                    .strip_prefix(&full)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
+        .map(|change| change.path.clone())
 }
 
 fn auth(hub: &mut Hub, request: &Request) -> Result<String, String> {
@@ -759,6 +849,7 @@ async fn ensure_anchor(
     share: bool,
 ) -> Result<(), String> {
     let mut locked = hub.lock().await;
+    start_new_folder_fresh(&locked, key)?;
     locked
         .anchors
         .entry(key.to_string())
@@ -774,28 +865,33 @@ async fn ensure_anchor(
     save_anchors(&locked, &sync_root)
 }
 
+/// A folder registered for the first time has nothing agreed yet, whatever an
+/// older one of the same name left behind. Its new id makes clients merge.
+fn start_new_folder_fresh(hub: &Hub, key: &str) -> Result<(), String> {
+    if hub.anchors.contains_key(key) || hub.sync_root.join(key).is_dir() {
+        return Ok(());
+    }
+    HubStore::new(hub.sync_root.clone(), hub.state_dir.clone()).forget(key)
+}
+
 fn safe_rel(path: &str) -> Result<PathBuf, String> {
     if path.contains('\0') || path.starts_with('/') || path.starts_with('\\') {
         return Err("bad path".into());
     }
-    let rel = Path::new(path);
-    for component in rel.components() {
+    let mut out = PathBuf::new();
+    for component in Path::new(path).components() {
         match component {
             std::path::Component::Normal(name) => {
-                let name = name.to_string_lossy();
-                if name == ".sinkd"
-                    || name.contains(".sinkd-conflict-")
-                    || name == "."
-                    || name == ".."
-                {
+                if name == ".sinkd" || name.to_string_lossy().contains(".sinkd-conflict-") {
                     return Err("bad path".into());
                 }
+                out.push(name);
             }
             std::path::Component::CurDir => {}
             _ => return Err("bad path".into()),
         }
     }
-    Ok(rel.to_path_buf())
+    Ok(out)
 }
 
 pub(crate) fn load_users(state: &Path) -> Result<HashMap<String, String>, String> {
@@ -813,7 +909,10 @@ async fn tree(hub: &SharedHub, request: &Request, name: &str, known_head: u64) -
             Err(message) => return Reply::Failed { message },
         }
     };
-    let key = anchor_key(&user, name);
+    let key = match anchor_key(&user, name) {
+        Ok(key) => key,
+        Err(message) => return Reply::Failed { message },
+    };
     if let Err(message) = ensure_anchor(hub, &key, name, &user, false).await {
         return Reply::Failed { message };
     }
@@ -846,9 +945,22 @@ async fn tree(hub: &SharedHub, request: &Request, name: &str, known_head: u64) -
             HubStore::new(locked.sync_root.clone(), locked.state_dir.clone()),
         )
     };
-    let _guard = lock.lock().await;
-    let _ = store.drop_old_partials(&key);
-    match store.tree(&key, known_head, head, &id, "hub", &BootClock) {
+    let started = tokio::time::Instant::now();
+    let Ok(guard) = timeout(TREE_WAIT, lock.lock_owned()).await else {
+        return Reply::Busy;
+    };
+    // The first scan of a large folder hashes all of it. It carries on past the
+    // wait, and the next request finds the hashes in the index.
+    let scan = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let _ = store.drop_old_partials(&key);
+        store.tree(&key, known_head, head, &id, "hub", &BootClock)
+    });
+    let left = TREE_WAIT.saturating_sub(started.elapsed());
+    let Ok(done) = timeout(left, scan).await else {
+        return Reply::Busy;
+    };
+    match done.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(sinkd_engine::TreeReply::Unchanged { head, id }) => Reply::Unchanged { head, id },
         Ok(sinkd_engine::TreeReply::Busy) => Reply::Busy,
         Ok(sinkd_engine::TreeReply::Tree {
@@ -955,19 +1067,24 @@ async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &st
     };
     let head = anchor.generation;
     let lock = Arc::clone(&anchor.lock);
-    let root = locked.sync_root.join(anchor_key);
+    let sync_root = locked.sync_root.clone();
+    let root = sync_root.join(anchor_key);
     drop(locked);
     // Commit holds this lock while live files move, so a listing never sees half a push.
     let _guard = lock.lock().await;
-    let folder = root.join(&rel);
     let rules = Rules::load(&root, &[]);
     let mut entries = Vec::new();
-    let Ok(read) = std::fs::read_dir(&folder) else {
+    let Ok(folder) = Root::open(&sync_root)
+        .and_then(|top| top.dir(anchor_key))
+        .and_then(|anchor| anchor.dir(&rel))
+    else {
         return Reply::Listing { head, entries };
     };
-    for item in read.flatten() {
-        let Ok(kind) = item.file_type() else { continue };
-        let name = item.file_name().to_string_lossy().to_string();
+    for os_name in folder.list("").unwrap_or_default() {
+        let Ok(meta) = folder.metadata(&os_name) else {
+            continue;
+        };
+        let name = os_name.to_string_lossy().to_string();
         if name.starts_with('.') || name.contains(".sinkd-conflict-") {
             continue;
         }
@@ -976,21 +1093,15 @@ async fn list_dir(hub: &SharedHub, request: &Request, anchor_key: &str, dir: &st
         } else {
             format!("{dir}/{name}")
         };
-        let is_dir = kind.is_dir();
+        let is_dir = meta.is_dir();
         if rules.ignored(&child, is_dir) {
             continue;
         }
-        let meta = item.metadata().ok();
-        let mtime = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
         entries.push(EntryInfo {
             name,
             dir: is_dir,
-            size: meta.map_or(0, |m| m.len()),
-            mtime,
+            size: meta.size,
+            mtime: (meta.mtime_ns / 1_000_000_000).max(0),
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1038,18 +1149,21 @@ async fn get_grant(
             message: "missing anchor".into(),
         };
     };
-    let src = locked.sync_root.join(anchor_key).join(&rel);
-    let Ok(meta) = std::fs::symlink_metadata(&src) else {
+    let Ok(meta) = Root::open(&locked.sync_root)
+        .and_then(|top| top.dir(anchor_key))
+        .and_then(|folder| folder.metadata(&rel))
+    else {
         return Reply::Failed {
             message: "missing file".into(),
         };
     };
-    if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
+    if !(meta.is_file() || meta.is_dir()) {
         return Reply::Failed {
             message: "not a file".into(),
         };
     }
     let is_dir = meta.is_dir();
+    let src = locked.sync_root.join(anchor_key).join(&rel);
     let head = anchor.generation;
     let Ok(token) = random_bytes::<16>() else {
         return Reply::Failed {
@@ -1120,24 +1234,21 @@ async fn handle_data(
         .await
         .map_err(|_| "token timed out".to_string())?
         .map_err(|e| format!("token: {e}"))?;
-    let permit = {
+    let (permit, sync_root) = {
         let mut locked = hub.lock().await;
         let staging = matches!(
             locked.permits.get(&token).map(|permit| &permit.kind),
             Some(JobKind::Reflect { staging: true, .. })
         );
-        if staging {
-            locked
-                .permits
-                .get(&token)
-                .cloned()
-                .ok_or_else(|| "unknown or expired token".to_string())?
+        let permit = if staging {
+            locked.permits.get(&token).cloned()
         } else {
-            locked
-                .permits
-                .remove(&token)
-                .ok_or_else(|| "unknown or expired token".to_string())?
-        }
+            locked.permits.remove(&token)
+        };
+        (
+            permit.ok_or_else(|| "unknown or expired token".to_string())?,
+            locked.sync_root.clone(),
+        )
     };
     let Permit {
         dir,
@@ -1156,15 +1267,6 @@ async fn handle_data(
         staging,
     } = kind;
     log::debug!("{anchor_key}: transfer for {client_id}, client_sends={client_sends}");
-    let transfer_dir = if staging {
-        sinkd_engine::prepare_hub_stage(&dir)?
-    } else {
-        dir.clone()
-    };
-    if staging && client_sends {
-        sinkd_engine::seed_delta(&dir, &transfer_dir, &paths)?;
-    }
-    let rules = Rules::load(&transfer_dir, &ignore);
     let std_sock = sock.into_std().map_err(|e| e.to_string())?;
     std_sock.set_nonblocking(false).map_err(|e| e.to_string())?;
     let _ = std_sock.set_read_timeout(Some(Duration::from_secs(120)));
@@ -1172,13 +1274,14 @@ async fn handle_data(
     let stats = tokio::task::spawn_blocking(move || {
         sinkd_engine::hub_transfer(
             &std_sock,
+            &sync_root,
             &dir,
             staging,
             client_sends,
             delete,
             update_only,
             &paths,
-            rules,
+            &ignore,
             key,
         )
     })
@@ -1241,20 +1344,26 @@ async fn set_watch(
         Ok(user) => user,
         Err(message) => return Reply::Failed { message },
     };
-    let keys = anchors
+    let keys: Vec<String> = match anchors
         .iter()
         .map(|anchor| anchor_key(&user, &anchor.name))
-        .collect();
-    for anchor in anchors {
-        let key = anchor_key(&user, &anchor.name);
+        .collect()
+    {
+        Ok(keys) => keys,
+        Err(message) => return Reply::Failed { message },
+    };
+    for (anchor, key) in anchors.iter().zip(&keys) {
         let path = if anchor.path.is_empty() {
             anchor.name.clone()
         } else {
             anchor.path.clone()
         };
+        if let Err(message) = start_new_folder_fresh(&locked, key) {
+            return Reply::Failed { message };
+        }
         locked
             .anchors
-            .entry(key)
+            .entry(key.clone())
             .and_modify(|existing| {
                 existing.path.clone_from(&path);
             })
@@ -1291,7 +1400,10 @@ async fn drop_watch(hub: &SharedHub, request: &Request, name: &str, delete: bool
         Ok(user) => user,
         Err(message) => return Reply::Failed { message },
     };
-    let key = anchor_key(&user, name);
+    let key = match anchor_key(&user, name) {
+        Ok(key) => key,
+        Err(message) => return Reply::Failed { message },
+    };
     if let Some(device) = locked.watches.get_mut(&request.client_id) {
         device.keys.retain(|watched| watched != &key);
     }
@@ -1339,10 +1451,11 @@ pub(crate) fn delete_hub_copy(hub: &mut Hub, key: &str) -> Result<(), String> {
     if hub.anchors.remove(key).is_none() {
         return Err("missing anchor".into());
     }
-    let dir = hub.sync_root.join(key);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    match Root::open(&hub.sync_root).and_then(|top| top.remove_tree(key)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
     }
+    HubStore::new(hub.sync_root.clone(), hub.state_dir.clone()).forget(key)?;
     let root = hub.sync_root.clone();
     save_anchors(hub, &root)
 }
@@ -1386,6 +1499,13 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
     Ok(store
         .anchors
         .into_iter()
+        .filter(|(key, _)| {
+            let valid = sinkd_core::valid_anchor_key(key);
+            if !valid {
+                log::warn!("skipping stored folder with a bad name: {key:?}");
+            }
+            valid
+        })
         .map(|(key, stored)| {
             (
                 key,
@@ -1546,9 +1666,13 @@ mod watch_test {
         assert!(root.join("tony/abc/note.txt").exists());
 
         hub.watches.get_mut("dev").unwrap().keys.clear();
+        let index = sinkd_engine::index_path(&hub.state_dir, "tony/abc");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, []).unwrap();
         delete_hub_copy(&mut hub, "tony/abc").unwrap();
         assert!(!hub.anchors.contains_key("tony/abc"));
         assert!(!root.join("tony/abc").exists());
+        assert!(!index.exists());
 
         hub.anchors.insert(
             "tony/abc".into(),
@@ -1606,5 +1730,300 @@ mod notify_test {
         let n = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"STATUS=pair code 424242\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod name_test {
+    use std::collections::{HashMap, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use sinkd_proto::{encode, Body, Change, Reply, Request, WatchAnchor, WireEntry, VERSION};
+    use tokio::sync::{watch, Mutex};
+
+    use super::{answer, Anchor, Hub, SharedHub};
+
+    fn hub(root: &Path) -> SharedHub {
+        let (pair_tx, _) = watch::channel(0_u64);
+        let mut anchors = HashMap::new();
+        anchors.insert(
+            "bob/notes".to_string(),
+            Anchor {
+                generation: 1,
+                path: "~/notes".into(),
+                user: "bob".into(),
+                share: false,
+                id: "id".into(),
+                lock: Arc::new(Mutex::new(())),
+            },
+        );
+        Arc::new(Mutex::new(Hub {
+            anchors,
+            permits: HashMap::new(),
+            committed: HashMap::new(),
+            peers: HashMap::from([("dev".to_string(), [1_u8; 32])]),
+            users: HashMap::from([("dev".to_string(), "tony".to_string())]),
+            sync_root: root.join("sync"),
+            state_dir: root.join("state"),
+            watches: HashMap::new(),
+            pending: None,
+            pair_gen: pair_tx,
+            events: VecDeque::default(),
+            seen: HashMap::new(),
+        }))
+    }
+
+    fn outside_tony(sync: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![sync.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let rel = path.strip_prefix(sync).unwrap().to_path_buf();
+                if rel.starts_with("tony") || rel.starts_with(".sinkd/anchors.toml") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                }
+                out.push(rel);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    async fn ask(hub: &SharedHub, body: Body) -> Reply {
+        let request = Request {
+            version: VERSION,
+            client_id: "dev".into(),
+            secret: [1; 32],
+            body,
+        };
+        let bytes = zenoh::bytes::ZBytes::from(encode(&request).unwrap());
+        answer(hub, 1, Some(&bytes)).await
+    }
+
+    #[tokio::test]
+    async fn folder_names_stay_inside_the_user_folder() {
+        let root = std::env::temp_dir().join(format!("sinkd-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sync/bob/notes")).unwrap();
+        std::fs::create_dir_all(root.join("sync/tony")).unwrap();
+        std::fs::create_dir_all(root.join("sync/.sinkd")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("sync/bob/notes/keep.txt"), b"keep").unwrap();
+        let hub = hub(&root);
+        let before = outside_tony(&root.join("sync"));
+        let names = [
+            "../bob/notes",
+            "x/../../bob/notes",
+            "../new",
+            "..",
+            ".",
+            "",
+            "a/./b",
+            "a//b",
+            "a\\b",
+            "a\0b",
+            ".sinkd",
+            "a/.sinkd/b",
+        ];
+        for name in names {
+            let tree = Body::Tree {
+                name: name.into(),
+                known_head: 0,
+            };
+            let push = Body::Push {
+                name: name.into(),
+                changes: vec![Change {
+                    path: "new.txt".into(),
+                    base: None,
+                    new: Some(WireEntry {
+                        kind: 0,
+                        hash: [0; 32],
+                        size: 0,
+                        exec: false,
+                        target: String::new(),
+                    }),
+                    age_ms: 0,
+                }],
+                encryption: false,
+            };
+            let pull = Body::Pull {
+                name: name.into(),
+                paths: vec!["keep.txt".into()],
+                encryption: false,
+            };
+            let watched = Body::Watch {
+                host: "h".into(),
+                anchors: vec![WatchAnchor {
+                    name: name.into(),
+                    path: String::new(),
+                }],
+            };
+            let dropped = Body::Drop {
+                name: name.into(),
+                delete: true,
+            };
+            for body in [tree, push, pull, watched, dropped] {
+                let label = format!("{body:?}");
+                let reply = ask(&hub, body).await;
+                assert!(matches!(reply, Reply::Failed { .. }), "{label}: {reply:?}");
+            }
+        }
+        assert_eq!(outside_tony(&root.join("sync")), before);
+        assert_eq!(
+            std::fs::read(root.join("sync/bob/notes/keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(hub.lock().await.anchors.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `tony/notes` holds `door`, a link to bob's folder.
+    async fn doored(root: &Path) -> SharedHub {
+        let sync = root.join("sync");
+        std::fs::create_dir_all(sync.join("bob/notes")).unwrap();
+        std::fs::create_dir_all(sync.join("tony/notes")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(sync.join("bob/notes/keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink("../../bob/notes", sync.join("tony/notes/door")).unwrap();
+        let hub = hub(root);
+        for key in ["tony/notes", "tony/notes/inner"] {
+            hub.lock().await.anchors.insert(
+                key.into(),
+                Anchor {
+                    generation: 1,
+                    path: "p".into(),
+                    user: "tony".into(),
+                    share: false,
+                    id: "id".into(),
+                    lock: Arc::new(Mutex::new(())),
+                },
+            );
+        }
+        hub
+    }
+
+    #[tokio::test]
+    async fn list_and_get_stop_at_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let list = Body::List {
+            anchor_key: "tony/notes".into(),
+            dir: "door".into(),
+        };
+        let reply = ask(&hub, list).await;
+        assert!(
+            matches!(&reply, Reply::Listing { entries, .. } if entries.is_empty()),
+            "{reply:?}"
+        );
+        let get = Body::Get {
+            anchor_key: "tony/notes".into(),
+            path: "door/keep.txt".into(),
+            encryption: false,
+        };
+        let reply = ask(&hub, get).await;
+        assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_push_cannot_replace_a_synced_folder_with_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let push = Body::Push {
+            name: "notes".into(),
+            changes: vec![Change {
+                path: "inner".into(),
+                base: None,
+                new: Some(WireEntry {
+                    kind: 1,
+                    hash: sinkd_engine::hash_bytes(b"/etc"),
+                    size: 4,
+                    exec: false,
+                    target: "/etc".into(),
+                }),
+                age_ms: 0,
+            }],
+            encryption: false,
+        };
+        let Reply::Need { token, .. } = ask(&hub, push).await else {
+            panic!("no grant");
+        };
+        let stage = tmp.path().join("sync/tony/notes/.sinkd/stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::os::unix::fs::symlink("/etc", stage.join("inner")).unwrap();
+        let commit = Body::Commit {
+            token,
+            paths: vec!["inner".into()],
+        };
+        let reply = ask(&hub, commit).await;
+        assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
+        assert!(std::fs::symlink_metadata(tmp.path().join("sync/tony/notes/inner")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tree_of_a_slow_scan_is_answered_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let hold = tmp.path().join("state/scan-hold");
+        std::fs::write(&hold, "tony/notes 25000\n").unwrap();
+        let tree = || Body::Tree {
+            name: "notes".into(),
+            known_head: 0,
+        };
+        let reply = ask(&hub, tree()).await;
+        assert!(matches!(reply, Reply::Busy), "{reply:?}");
+        std::fs::remove_file(&hold).unwrap();
+        let reply = ask(&hub, tree()).await;
+        assert!(matches!(reply, Reply::Tree { .. }), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_past_the_limit_is_told_the_hub_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let reply = super::admit(&tokio::sync::Semaphore::new(0), &hub, 1, None).await;
+        assert!(
+            matches!(&reply, Reply::Failed { message } if message == "hub busy"),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_are_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let large = Body::Watch {
+            host: "h".repeat(129 * 1024 * 1024),
+            anchors: Vec::new(),
+        };
+        let reply = ask(&hub, large).await;
+        assert!(matches!(reply, Reply::Failed { .. }), "size: {reply:?}");
+        let many = Body::Pull {
+            name: "notes".into(),
+            paths: vec!["a".into(); 500_001],
+            encryption: false,
+        };
+        let reply = ask(&hub, many).await;
+        assert!(matches!(reply, Reply::Failed { .. }), "count");
+    }
+
+    #[test]
+    fn stored_folder_keys_with_bad_names_are_skipped() {
+        let root = std::env::temp_dir().join(format!("sinkd-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".sinkd")).unwrap();
+        let row = |key: &str| {
+            format!("[anchors.\"{key}\"]\ngeneration = 1\npath = \"p\"\nuser = \"tony\"\nshare = false\n")
+        };
+        let text = format!("format = 2\n{}{}", row("tony/ok"), row("tony/../bob/notes"));
+        std::fs::write(root.join(".sinkd/anchors.toml"), text).unwrap();
+        let loaded = super::load_anchors(&root).unwrap();
+        let keys: Vec<_> = loaded.keys().collect();
+        assert_eq!(keys, ["tony/ok"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

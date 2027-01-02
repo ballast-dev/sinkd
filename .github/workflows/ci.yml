@@ -33,15 +33,14 @@ jobs:
       - name: clippy (lint)
         run: just lint x86_64-unknown-linux-musl
 
-      # Tests stay off until the engine fold settles.
-      # - name: Test bins
-      #   run: just test bins x86_64-unknown-linux-musl
-      #
-      # - name: Test sim
-      #   run: just test sim x86_64-unknown-linux-musl
-      #
-      # - name: Test ui
-      #   run: just test ui
+      - name: Test bins
+        run: just test bins x86_64-unknown-linux-musl
+
+      - name: Test sim
+        run: just test sim x86_64-unknown-linux-musl
+
+      - name: Test ui
+        run: just test ui
 
   build:
     needs: [test]

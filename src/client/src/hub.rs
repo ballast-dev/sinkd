@@ -9,6 +9,15 @@ use sinkd_proto::{rpc_key, AnchorInfo, Body, EntryInfo, Reply, Request, VERSION}
 
 use crate::{list_endpoint, rpc_call};
 
+/// What was agreed for a folder that stops syncing. Adding it again merges afresh.
+fn forget_agreed(state: &Path, name: &str) -> Result<(), String> {
+    let key = sinkd_core::anchor_key(&crate::daemon::user_of(state), name)?;
+    match std::fs::remove_file(sinkd_engine::index_path(state, &key)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub head: u64,
@@ -17,6 +26,7 @@ pub struct Listing {
 
 pub struct HubClient {
     session: zenoh::Session,
+    state: PathBuf,
     bundle: ClientBundle,
     server: String,
     rpc: String,
@@ -48,6 +58,7 @@ impl HubClient {
         .is_ok_and(|draft| draft.encryption);
         Ok(Self {
             session,
+            state: state.to_path_buf(),
             bundle,
             server,
             rpc,
@@ -60,8 +71,15 @@ impl HubClient {
     }
 
     pub async fn drop_anchor(&self, name: String, delete: bool) -> Result<(), String> {
-        match self.rpc(Body::Drop { name, delete }).await? {
-            Reply::Ok => Ok(()),
+        let name = sinkd_core::clean_typed(&name);
+        match self
+            .rpc(Body::Drop {
+                name: name.clone(),
+                delete,
+            })
+            .await?
+        {
+            Reply::Ok => forget_agreed(&self.state, &name),
             Reply::Failed { message } => Err(message),
             _ => Err("unexpected reply".into()),
         }

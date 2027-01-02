@@ -57,7 +57,7 @@ pub fn load_client_draft(path: &Path) -> Result<ClientDraft, String> {
     if !path.exists() {
         return Ok(ClientDraft::default());
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = crate::read_owned_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse_client_draft(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 

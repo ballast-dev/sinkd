@@ -36,7 +36,7 @@ pub(crate) fn list_endpoint(
     let path = config.map_or_else(|| config_dir().join("client.toml"), PathBuf::from);
     let file = if path.exists() {
         let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            sinkd_core::read_owned_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         toml::from_str::<File>(&text).map_err(|e| format!("{}: {e}", path.display()))?
     } else {
         File::default()

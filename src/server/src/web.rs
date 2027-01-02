@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use sinkd_core::{
     admin_matches, admin_needs_claim, admin_needs_setup, admin_user, claim_admin, create_admin,
     ensure_web_cert, load_devices, load_peers, random_bytes, remove_peer, store_admin_password,
-    user_matches, ServerSettings,
+    user_matches, Root, ServerSettings,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -283,8 +283,12 @@ fn router(web: Web) -> Router {
 
 fn tls_acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cert_file = std::fs::File::open(cert).map_err(|e| e.to_string())?;
-    let key_file = std::fs::File::open(key).map_err(|e| e.to_string())?;
+    let cert_file = sinkd_core::check_owned_links(cert)
+        .and_then(|()| std::fs::File::open(cert))
+        .map_err(|e| e.to_string())?;
+    let key_file = sinkd_core::check_owned_links(key)
+        .and_then(|()| std::fs::File::open(key))
+        .map_err(|e| e.to_string())?;
     let certs = rustls_pemfile::certs(&mut BufReader::new(cert_file))
         .collect::<Result<Vec<CertificateDer<'static>>, _>>()
         .map_err(|e| e.to_string())?;
@@ -829,7 +833,9 @@ async fn arm_pair(State(web): State<Web>, headers: HeaderMap) -> Result<Json<Val
     web.hub.lock().await.pending = Some((code.clone(), Instant::now()));
     eprintln!("pair code {code} (web)");
     crate::sd_status(&format!("pair code {code}"));
-    let _ = sinkd_core::write_pair_code(&web.state_dir, &code);
+    if let Err(e) = sinkd_core::write_pair_code(&web.state_dir, &code) {
+        log::warn!("pair code file: {e}");
+    }
     let host = public_host(&headers);
     let host = if host.contains(':') {
         format!("[{host}]")
@@ -937,24 +943,21 @@ async fn files(
 ) -> Result<Json<Value>, ApiError> {
     let path = scoped_path(&web, &headers, &query.path).await?;
     let root = web.hub.lock().await.sync_root.clone();
-    let dir = resolve_inside(&root, &path)?;
+    let (top, rel) = open_inside(&root, &path)?;
     let mut entries = Vec::new();
-    let read = std::fs::read_dir(&dir).map_err(|e| ApiError::bad(e.to_string()))?;
-    for item in read.flatten() {
-        let name = item.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(item.path()) else {
+    let dir = top.dir(&rel).map_err(|e| missing(&e))?;
+    for name in dir.list("").map_err(|e| ApiError::bad(e.to_string()))? {
+        let Ok(meta) = dir.metadata(&name) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        let name = name.to_string_lossy().to_string();
+        if name.starts_with('.') || meta.is_symlink() {
             continue;
         }
         entries.push(json!({
             "name": name,
             "dir": meta.is_dir(),
-            "size": meta.len(),
+            "size": meta.size,
         }));
     }
     entries.sort_by(|a, b| {
@@ -971,14 +974,13 @@ async fn raw_file(
 ) -> Result<Response, ApiError> {
     let scoped = scoped_path(&web, &headers, &query.path).await?;
     let root = web.hub.lock().await.sync_root.clone();
-    let path = resolve_inside(&root, &scoped)?;
-    let meta = std::fs::metadata(&path).map_err(|e| ApiError::bad(e.to_string()))?;
-    if !meta.is_file() {
+    let (top, path) = open_inside(&root, &scoped)?;
+    if !top.metadata(&path).map_err(|e| missing(&e))?.is_file() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "not a file"));
     }
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let file = top.open_file(&path).map_err(|e| missing(&e))?;
+    let meta = file.metadata().map_err(|e| ApiError::bad(e.to_string()))?;
+    let file = tokio::fs::File::from_std(file);
     let name = path.file_name().map_or_else(
         || "download".into(),
         |name| name.to_string_lossy().replace('"', ""),
@@ -1046,35 +1048,28 @@ async fn scoped_path(web: &Web, headers: &HeaderMap, path: &str) -> Result<Strin
     }
 }
 
-fn resolve_inside(root: &Path, rel: &str) -> Result<PathBuf, ApiError> {
-    if rel.contains('\0') {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad path"));
-    }
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad path"));
-    }
-    for component in rel_path.components() {
+/// The sync root and the clean path below it. Nothing below is reached through a link.
+fn open_inside(root: &Path, rel: &str) -> Result<(Root, PathBuf), ApiError> {
+    let bad = || ApiError::new(StatusCode::BAD_REQUEST, "bad path");
+    let mut clean = PathBuf::new();
+    for component in Path::new(rel).components() {
         match component {
-            std::path::Component::Normal(name) if name != ".sinkd" && name != ".." => {}
+            std::path::Component::Normal(name) if name != ".sinkd" => clean.push(name),
             std::path::Component::CurDir => {}
-            _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad path")),
+            _ => return Err(bad()),
         }
     }
-    let root = root
-        .canonicalize()
-        .map_err(|e| ApiError::bad(e.to_string()))?;
-    let joined = root.join(rel_path);
-    if !joined.exists() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "missing path"));
+    let top = Root::open(root).map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok((top, clean))
+}
+
+fn missing(err: &std::io::Error) -> ApiError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            ApiError::new(StatusCode::NOT_FOUND, "missing path")
+        }
+        _ => ApiError::bad(err.to_string()),
     }
-    let canon = joined
-        .canonicalize()
-        .map_err(|e| ApiError::bad(e.to_string()))?;
-    if !canon.starts_with(&root) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad path"));
-    }
-    Ok(canon)
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -1145,7 +1140,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{image_type, tls_acceptor, TlsListen};
+    use super::{image_type, tls_acceptor, Role, Session, TlsListen, Web};
 
     #[test]
     fn inline_preview_accepts_browser_images_only() {
@@ -1259,5 +1254,71 @@ mod tests {
         assert!(body.contains("hub"), "{body}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn web_files_stop_at_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync = tmp.path().join("sync");
+        std::fs::create_dir_all(sync.join("bob/notes")).unwrap();
+        std::fs::create_dir_all(sync.join("tony")).unwrap();
+        std::fs::write(sync.join("bob/notes/keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink("../bob/notes", sync.join("tony/door")).unwrap();
+        let (web, headers) = test_web(tmp.path(), "tony");
+        for path in ["tony/door", "tony/door/keep.txt"] {
+            let query = || {
+                axum::extract::Query(super::PathQuery {
+                    path: path.into(),
+                    inline: false,
+                })
+            };
+            let state = axum::extract::State(web.clone());
+            assert!(
+                super::files(state.clone(), headers.clone(), query())
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+            assert!(
+                super::raw_file(state, headers.clone(), query())
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    fn test_web(root: &std::path::Path, user: &str) -> (Web, axum::http::HeaderMap) {
+        let (pair_tx, pair_rx) = tokio::sync::watch::channel(0_u64);
+        let session = Session {
+            at: std::time::Instant::now(),
+            role: Role::User(user.into()),
+        };
+        let web = Web {
+            hub: Arc::new(tokio::sync::Mutex::new(crate::Hub {
+                anchors: std::collections::HashMap::new(),
+                permits: std::collections::HashMap::new(),
+                committed: std::collections::HashMap::new(),
+                peers: std::collections::HashMap::new(),
+                users: std::collections::HashMap::new(),
+                sync_root: root.join("sync"),
+                state_dir: root.join("state"),
+                watches: std::collections::HashMap::new(),
+                pending: None,
+                pair_gen: pair_tx,
+                events: std::collections::VecDeque::default(),
+                seen: std::collections::HashMap::new(),
+            })),
+            state_dir: root.join("state"),
+            pair_port: 0,
+            secure: false,
+            sessions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::from([("t".to_string(), session)]))),
+            attempts: Arc::default(),
+            pair_rx,
+            usage: Arc::default(),
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::COOKIE, "sinkd=t".parse().unwrap());
+        (web, headers)
     }
 }

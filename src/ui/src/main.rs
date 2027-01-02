@@ -346,7 +346,7 @@ impl App {
             crumb_menu: None,
             marks: BTreeSet::new(),
             gone: BTreeSet::new(),
-            vim: config::load_vim(),
+            vim: false,
             pending_g: false,
             select_first: false,
             confirm: None,
@@ -370,6 +370,10 @@ impl App {
             hub_code: String::new(),
             after_save: false,
         };
+        match config::load_vim() {
+            Ok(on) => app.vim = on,
+            Err(error) => app.note(error, true),
+        }
         let draft = app.saved.clone();
         let hidden = std::env::args().any(|arg| arg == "--tray");
         let open = if hidden {
@@ -787,7 +791,9 @@ impl App {
             }
             Message::Vim(on) => {
                 self.vim = on;
-                config::save_vim(on);
+                if let Err(error) = config::save_vim(on) {
+                    self.note(error, true);
+                }
                 Task::none()
             }
             Message::Open(name) => match self.local(Some(&name)) {

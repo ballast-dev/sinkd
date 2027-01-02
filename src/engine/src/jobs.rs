@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sinkd_core::Rules;
+use sinkd_core::{Root, Rules};
 
 use crate::bind as sys;
 
@@ -19,6 +19,7 @@ const OK: i32 = sys::reflect_code_REFLECT_OK.cast_signed();
 const IDLE: i32 = sys::reflect_code_REFLECT_JOB_IDLE.cast_signed();
 const RUNNING: i32 = sys::reflect_code_REFLECT_JOB_RUNNING.cast_signed();
 const DEL_LIMIT: i32 = sys::reflect_code_REFLECT_ERR_DEL_LIMIT.cast_signed();
+const VANISHED: i32 = sys::reflect_code_REFLECT_ERR_VANISHED.cast_signed();
 
 // The filter runs on several libreflect threads at once.
 const _: () = {
@@ -76,6 +77,8 @@ pub struct Stats {
     pub files: i32,
     pub bytes: i64,
     pub deleted: i32,
+    /// Something disappeared from the source during the run. The rest was copied.
+    pub vanished: bool,
 }
 
 fn stats_of(result: &sys::reflect_result) -> Stats {
@@ -84,6 +87,7 @@ fn stats_of(result: &sys::reflect_result) -> Stats {
             files: 0,
             bytes: 0,
             deleted: 0,
+            vanished: code_of(result.code) == VANISHED,
         };
     }
     let stats = unsafe { &*result.stats };
@@ -91,6 +95,7 @@ fn stats_of(result: &sys::reflect_result) -> Stats {
         files: stats.xferred_files,
         bytes: stats.total_transferred_size,
         deleted: stats.deleted_files,
+        vanished: code_of(result.code) == VANISHED,
     }
 }
 
@@ -214,6 +219,14 @@ impl Job {
         )
     }
 
+    /// Fail the job rather than write through a link found at the destination.
+    fn guard_dest(&mut self) -> Result<(), String> {
+        explain(
+            &unsafe { sys::reflect_job_set_dest_guard(&raw mut self.raw, 1) },
+            &[OK, IDLE],
+        )
+    }
+
     fn allow_paths(&mut self, paths: &[String]) -> Result<(), String> {
         let mut set = std::collections::BTreeSet::new();
         for path in paths {
@@ -306,6 +319,10 @@ impl Job {
                     .unwrap_or(dir)
                     .join("partial");
                 std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+                // Partial files must not be redirected out through a planted link.
+                if std::fs::symlink_metadata(&partial).map_err(|e| e.to_string())?.is_symlink() {
+                    return Err(format!("{} is a link", partial.display()));
+                }
                 let partial_c =
                     CString::new(partial.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
                 opts.run.keep_partial = 1;
@@ -330,6 +347,9 @@ impl Job {
         explain(&result, &[IDLE])?;
         job.ready = true;
         job.arm_callbacks()?;
+        if matches!(side, TransferSide::Receive) {
+            job.guard_dest()?;
+        }
         Ok(job)
     }
 
@@ -347,7 +367,7 @@ impl Job {
 
     pub fn run(&mut self) -> Result<Stats, String> {
         let result = unsafe { sys::reflect_job_run(&raw mut self.raw) };
-        explain(&result, &[OK])?;
+        explain(&result, &[OK, VANISHED])?;
         Ok(stats_of(&result))
     }
 }
@@ -463,26 +483,56 @@ pub fn sync_socket_keyed(
     )
 }
 
-/// Copy the live file into staging so a later receive can delta against it.
-/// Files larger than 64 MiB are left for a full transfer.
+/// Remove what an earlier, unfinished receive left in the way of `path`: a link
+/// at it or above it, or a file where a folder is needed.
+fn clear_way(dest: &Root, path: &Path) -> std::io::Result<()> {
+    let parents: Vec<&Path> = path
+        .ancestors()
+        .skip(1)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .collect();
+    for parent in parents.into_iter().rev() {
+        match dest.metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return dest.remove_file(parent),
+            Err(_) => return Ok(()),
+        }
+    }
+    match dest.metadata(path) {
+        Ok(meta) if meta.is_symlink() => dest.remove_file(path),
+        _ => Ok(()),
+    }
+}
+
+/// Make staging ready for a receive of `paths`, and copy each live file into it
+/// so the transfer can delta against it. Files larger than 64 MiB are left for a
+/// full transfer.
 pub fn seed_delta(live: &Path, dest: &Path, paths: &[String]) -> Result<(), String> {
     const MAX: u64 = 64 * 1024 * 1024;
+    let dest = Root::open(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     for path in paths {
-        let src = live.join(path);
-        let Ok(meta) = src.symlink_metadata() else {
+        clear_way(&dest, Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    }
+    let Ok(live) = Root::open(live) else {
+        return Ok(());
+    };
+    for path in paths {
+        let Ok(meta) = live.metadata(path) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX {
+        if !meta.is_file() || meta.size > MAX || dest.metadata(path).is_ok() {
             continue;
         }
-        let dst = dest.join(path);
-        if dst.exists() {
-            continue;
-        }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        let copy = || -> std::io::Result<()> {
+            if let Some(parent) = Path::new(path).parent() {
+                dest.create_dir_all(parent)?;
+            }
+            let mut source = live.open_file(path)?;
+            let mut target = dest.create_file(path)?;
+            std::io::copy(&mut source, &mut target)?;
+            target.set_permissions(source.metadata()?.permissions())
+        };
+        copy().map_err(|e| format!("{path}: {e}"))?;
     }
     Ok(())
 }
@@ -582,6 +632,40 @@ impl Drop for Seal {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seed_delta_does_not_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (live, stage, outside) = (
+            tmp.path().join("live"),
+            tmp.path().join("stage"),
+            tmp.path().join("outside"),
+        );
+        std::fs::create_dir_all(live.join("door")).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(live.join("door/new"), b"n").unwrap();
+        std::os::unix::fs::symlink(&outside, stage.join("door")).unwrap();
+        let _ = super::seed_delta(&live, &stage, &["door/new".into()]);
+        assert!(!outside.join("new").exists());
+    }
+
+    #[test]
+    fn receive_refuses_a_linked_partial_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("stage")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("partial")).unwrap();
+        let job = super::Job::open_fd(
+            super::Opts::default(),
+            super::TransferSide::Receive,
+            &tmp.path().join("stage"),
+            0,
+            1,
+            super::Rules::default(),
+        );
+        assert!(job.is_err());
+    }
+
     use std::fs;
     use std::net::{TcpListener, TcpStream};
     use std::path::PathBuf;
@@ -930,5 +1014,191 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Copies `from` to `to`, swapping `find` for the same number of bytes.
+    fn relay(mut from: TcpStream, mut to: TcpStream, find: &[u8], put: &[u8]) -> usize {
+        use std::io::{Read, Write};
+        let mut held = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut swapped = 0;
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            held.extend_from_slice(&buf[..n]);
+            while let Some(at) = held.windows(find.len()).position(|w| w == find) {
+                held[at..at + find.len()].copy_from_slice(put);
+                swapped += 1;
+            }
+            let partial = (1..find.len())
+                .rev()
+                .find(|&len| held.ends_with(&find[..len]))
+                .unwrap_or(0);
+            if to.write_all(&held[..held.len() - partial]).is_err() {
+                break;
+            }
+            held.drain(..held.len() - partial);
+        }
+        let _ = to.shutdown(std::net::Shutdown::Write);
+        swapped
+    }
+
+    #[test]
+    fn receive_keeps_names_inside_the_destination() {
+        const SENT: &str = "___outside";
+        const NAMED: &str = "../outside";
+        // The hub and the client both receive through `sync_socket_paths`.
+        for listed in [Vec::new(), vec![SENT.to_string()]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            let dst = tmp.path().join("hub/stage");
+            write(src.join(SENT), "body");
+            fs::create_dir_all(&dst).unwrap();
+
+            let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+            let middle = TcpListener::bind("127.0.0.1:0").unwrap();
+            let receiver_addr = receiver.local_addr().unwrap();
+            let middle_addr = middle.local_addr().unwrap();
+            let recv_dst = dst.clone();
+            let paths = listed.clone();
+            let recv = thread::spawn(move || {
+                let (sock, _) = receiver.accept().unwrap();
+                sync_socket_paths(
+                    &sock,
+                    TransferSide::Receive,
+                    &recv_dst,
+                    Opts::default(),
+                    Rules::default(),
+                    &paths,
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+            });
+            let proxy = thread::spawn(move || {
+                let (near, _) = middle.accept().unwrap();
+                let far = TcpStream::connect(receiver_addr).unwrap();
+                let (near_back, far_back) =
+                    (near.try_clone().unwrap(), far.try_clone().unwrap());
+                let back = thread::spawn(move || {
+                    relay(far_back, near_back, NAMED.as_bytes(), SENT.as_bytes())
+                });
+                let swapped = relay(near, far, SENT.as_bytes(), NAMED.as_bytes());
+                back.join().unwrap();
+                swapped
+            });
+            let sock = TcpStream::connect(middle_addr).unwrap();
+            let _ = sync_socket(
+                &sock,
+                TransferSide::Send,
+                &src,
+                Opts::default(),
+                Rules::default(),
+                None,
+            );
+            drop(sock);
+            let got = recv.join().unwrap();
+            assert!(proxy.join().unwrap() > 0, "the name was never rewritten");
+            assert!(
+                !tmp.path().join("hub/outside").exists(),
+                "written outside the destination, listed={listed:?}: {got:?}"
+            );
+            assert!(got.is_err(), "listed={listed:?}: {got:?}");
+        }
+    }
+
+    /// A staging folder where `door` was left as a link out of it, and a source
+    /// where `door` is a folder.
+    fn doored(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let (src, stage, outside) = (tmp.join("src"), tmp.join("stage"), tmp.join("outside"));
+        write(src.join("door/new"), "n");
+        fs::create_dir_all(&stage).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, stage.join("door")).unwrap();
+        (src, stage, outside)
+    }
+
+    fn try_receive(src: &Path, dst: &Path) -> Result<Stats, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dst = dst.to_path_buf();
+        let recv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sync_socket(&sock, TransferSide::Receive, &dst, Opts::default(), Rules::default(), None)
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        let _ = sync_socket(&sock, TransferSide::Send, src, Opts::default(), Rules::default(), None);
+        drop(sock);
+        recv.join().unwrap()
+    }
+
+    #[test]
+    fn receive_does_not_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, stage, outside) = doored(tmp.path());
+        let got = try_receive(&src, &stage);
+        assert!(!outside.join("new").exists(), "{got:?}");
+        assert!(got.is_err(), "{got:?}");
+    }
+
+    #[test]
+    fn a_link_left_in_staging_does_not_fail_the_next_receive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, stage, outside) = doored(tmp.path());
+        seed_delta(&src, &stage, &["door/new".into()]).unwrap();
+        try_receive(&src, &stage).unwrap();
+        assert!(!outside.join("new").exists());
+        assert_eq!(fs::read_to_string(stage.join("door/new")).unwrap(), "n");
+    }
+
+    /// Passes bytes on, and removes `gone` before the first reply reaches the sender.
+    fn send_while_removing(src: &Path, dst: &Path, gone: PathBuf) -> (Result<Stats, String>, Result<Stats, String>) {
+        use std::io::{Read, Write};
+        let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+        let middle = TcpListener::bind("127.0.0.1:0").unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+        let middle_addr = middle.local_addr().unwrap();
+        let dst = dst.to_path_buf();
+        let recv = thread::spawn(move || {
+            let (sock, _) = receiver.accept().unwrap();
+            sync_socket(&sock, TransferSide::Receive, &dst, Opts::default(), Rules::default(), None)
+        });
+        let proxy = thread::spawn(move || {
+            let (mut near, _) = middle.accept().unwrap();
+            let mut far = TcpStream::connect(receiver_addr).unwrap();
+            let (mut near_back, mut far_back) =
+                (near.try_clone().unwrap(), far.try_clone().unwrap());
+            let back = thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = far_back.read(&mut buf) {
+                    let _ = fs::remove_file(&gone);
+                    if near_back.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = near_back.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut near, &mut far);
+            let _ = far.shutdown(std::net::Shutdown::Write);
+            back.join().unwrap();
+        });
+        let sock = TcpStream::connect(middle_addr).unwrap();
+        let sent = sync_socket(&sock, TransferSide::Send, src, Opts::default(), Rules::default(), None);
+        drop(sock);
+        proxy.join().unwrap();
+        (sent, recv.join().unwrap())
+    }
+
+    #[test]
+    fn a_file_that_vanishes_mid_run_does_not_fail_either_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        write(src.join("gone"), "g");
+        write(src.join("kept"), "k");
+        fs::create_dir_all(&dst).unwrap();
+        let (sent, got) = send_while_removing(&src, &dst, src.join("gone"));
+        sent.unwrap();
+        got.unwrap();
+        assert_eq!(fs::read_to_string(dst.join("kept")).unwrap(), "k");
+        assert!(!dst.join("gone").exists());
     }
 }

@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 
 pub const VERSION: u8 = 1;
 
+/// Largest control request the hub reads.
+pub const MAX_REQUEST: usize = 128 * 1024 * 1024;
+
+/// Most changes, paths, or folders one request may name.
+pub const MAX_ENTRIES: usize = 500_000;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub version: u8,
