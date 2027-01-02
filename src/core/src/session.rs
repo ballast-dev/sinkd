@@ -65,7 +65,23 @@ pub async fn open_session(
                 endpoints,
                 format!("connect_private_key: \"{key}\", connect_certificate: \"{cert}\","),
                 "",
-                "",
+                // The TLS check takes any certificate from the hub CA or a public
+                // one, under any name. Say nothing to, and hear nothing from,
+                // anyone but the certificate the hub CA named as the hub.
+                r#",
+            access_control: {
+                enabled: true,
+                default_permission: "deny",
+                rules: [
+                    { id: "hub", key_exprs: ["**"], messages: ["put", "delete", "query", "reply", "declare_subscriber", "declare_queryable", "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"], permission: "allow" }
+                ],
+                subjects: [
+                    { id: "hub", cert_common_names: ["sinkd-server"] }
+                ],
+                policies: [
+                    { rules: ["hub"], subjects: ["hub"] }
+                ]
+            }"#,
             )
         }
     };

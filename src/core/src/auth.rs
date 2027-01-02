@@ -5,7 +5,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
+};
 
 use crate::rootfs::{read_owned, read_owned_to_string};
 use crate::atomic_write;
@@ -43,17 +45,57 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The hub's certificate name. Both ends decide who the hub is by it.
+pub(crate) const HUB_NAME: &str = "sinkd-server";
+
+fn certify(
+    name: &str,
+    key: &KeyPair,
+    issuer: &Certificate,
+    issuer_key: &KeyPair,
+) -> Result<String, String> {
+    let mut params = CertificateParams::new(vec![name.to_string()]).map_err(|e| e.to_string())?;
+    params.distinguished_name.remove(DnType::CommonName);
+    params.distinguished_name.push(DnType::CommonName, name);
+    let cert = params
+        .signed_by(key, issuer, issuer_key)
+        .map_err(|e| e.to_string())?;
+    Ok(cert.pem())
+}
+
 fn sign(
     name: &str,
     issuer: &Certificate,
     issuer_key: &KeyPair,
 ) -> Result<(String, String), String> {
     let key = KeyPair::generate().map_err(|e| e.to_string())?;
-    let params = CertificateParams::new(vec![name.to_string()]).map_err(|e| e.to_string())?;
-    let cert = params
-        .signed_by(&key, issuer, issuer_key)
-        .map_err(|e| e.to_string())?;
-    Ok((cert.pem(), key.serialize_pem()))
+    let cert = certify(name, &key, issuer, issuer_key)?;
+    Ok((cert, key.serialize_pem()))
+}
+
+fn load_ca(state: &Path) -> Result<(String, Certificate, KeyPair), String> {
+    let ca_pem = read_owned_to_string(&state.join("ca.pem")).map_err(|e| e.to_string())?;
+    let ca_key_pem = read_owned_to_string(&state.join("ca.key")).map_err(|e| e.to_string())?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
+    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| e.to_string())?;
+    let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
+    Ok((ca_pem, ca_cert, ca_key))
+}
+
+/// Earlier versions left the common name off the hub certificate. Same key, same
+/// CA, so paired devices keep working.
+fn name_server_cert(state: &Path) -> Result<(), String> {
+    let path = state.join("cert.pem");
+    let pem = read_owned_to_string(&path).map_err(|e| e.to_string())?;
+    let params = CertificateParams::from_ca_cert_pem(&pem).map_err(|e| e.to_string())?;
+    if params.distinguished_name.get(&DnType::CommonName) == Some(&HUB_NAME.into()) {
+        return Ok(());
+    }
+    let key_pem = read_owned_to_string(&state.join("key.pem")).map_err(|e| e.to_string())?;
+    let key = KeyPair::from_pem(&key_pem).map_err(|e| e.to_string())?;
+    let (_, ca_cert, ca_key) = load_ca(state)?;
+    let cert = certify(HUB_NAME, &key, &ca_cert, &ca_key)?;
+    atomic_write(&path, cert.as_bytes())
 }
 
 pub fn ensure_server_identity(state: &Path) -> Result<ServerIdentity, String> {
@@ -65,6 +107,7 @@ pub fn ensure_server_identity(state: &Path) -> Result<ServerIdentity, String> {
     let key_path = state.join("key.pem");
     if id_path.exists() && ca_path.exists() && cert_path.exists() && key_path.exists() {
         let id = read_owned_to_string(&id_path).map_err(|e| e.to_string())?;
+        name_server_cert(state)?;
         return Ok(ServerIdentity {
             id: id.trim().to_string(),
             ca_pem: ca_path,
@@ -80,7 +123,7 @@ pub fn ensure_server_identity(state: &Path) -> Result<ServerIdentity, String> {
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
     let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
-    let (cert_pem, key_pem) = sign("sinkd-server", &ca_cert, &ca_key)?;
+    let (cert_pem, key_pem) = sign(HUB_NAME, &ca_cert, &ca_key)?;
     write_mode(&id_path, format!("{id}\n").as_bytes(), 0o644)?;
     write_mode(&ca_path, ca_cert.pem().as_bytes(), 0o644)?;
     write_mode(&ca_key_path, ca_key_pem.as_bytes(), 0o600)?;
@@ -98,11 +141,7 @@ pub fn issue_client(
     state: &Path,
     client_id: &str,
 ) -> Result<(String, String, String, [u8; 32]), String> {
-    let ca_pem = read_owned_to_string(&state.join("ca.pem")).map_err(|e| e.to_string())?;
-    let ca_key_pem = read_owned_to_string(&state.join("ca.key")).map_err(|e| e.to_string())?;
-    let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
-    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| e.to_string())?;
-    let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
+    let (ca_pem, ca_cert, ca_key) = load_ca(state)?;
     let (cert_pem, key_pem) = sign(client_id, &ca_cert, &ca_key)?;
     let secret = random_bytes::<32>()?;
     Ok((ca_pem, cert_pem, key_pem, secret))
@@ -184,11 +223,7 @@ pub fn ensure_web_cert(state: &Path) -> Result<(PathBuf, PathBuf), String> {
     if cert_path.exists() && key_path.exists() {
         return Ok((cert_path, key_path));
     }
-    let ca_pem = read_owned_to_string(&state.join("ca.pem")).map_err(|e| e.to_string())?;
-    let ca_key_pem = read_owned_to_string(&state.join("ca.key")).map_err(|e| e.to_string())?;
-    let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(|e| e.to_string())?;
-    let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem).map_err(|e| e.to_string())?;
-    let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
+    let (_, ca_cert, ca_key) = load_ca(state)?;
     let (cert_pem, key_pem) = sign("sinkd-web", &ca_cert, &ca_key)?;
     write_mode(&cert_path, cert_pem.as_bytes(), 0o644)?;
     write_mode(&key_path, key_pem.as_bytes(), 0o600)?;
