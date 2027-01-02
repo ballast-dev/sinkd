@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sinkd_core::{load_client_bundle, open_session, ClientBundle, Role};
+use sinkd_engine::{Cancel, Stats};
 use sinkd_proto::{rpc_key, AnchorInfo, Body, EntryInfo, Reply, Request, VERSION};
-use sinkd_reflect::{sync_socket_keyed, Cancel, Opts, Side, Stats};
 
-use crate::{list_endpoint, place_download, rpc_call, staging_for};
+use crate::{list_endpoint, rpc_call};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
@@ -124,43 +124,26 @@ impl HubClient {
             Reply::Failed { message } => return Err(message),
             _ => return Err("unexpected reply".into()),
         };
-        let staging = staging_for(out)?;
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-        }
-        std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
         let out = out.to_path_buf();
         let host = self.server.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let copied = (|| {
-                let sock = std::net::TcpStream::connect((host.as_str(), data_port))
-                    .map_err(|e| e.to_string())?;
-                let _ = sock.set_nodelay(true);
-                let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
-                let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
-                std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
-                let stats = sync_socket_keyed(
-                    &sock,
-                    Side::Receive,
-                    &staging,
-                    Opts::default(),
-                    sinkd_core::Rules::default(),
-                    Some(Box::new(progress)),
-                    cancel.as_ref(),
-                    key,
-                    false,
-                )?;
-                place_download(&staging, &out, dir)?;
-                Ok(stats)
-            })();
-            if copied.is_err() {
-                let _ = std::fs::remove_dir_all(&staging);
-            }
-            copied
+        tokio::task::spawn_blocking(move || {
+            let sock = std::net::TcpStream::connect((host.as_str(), data_port))
+                .map_err(|e| e.to_string())?;
+            let _ = sock.set_nodelay(true);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
+            std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
+            sinkd_engine::get(
+                &sock,
+                &out,
+                dir,
+                Some(Box::new(progress)),
+                cancel.as_ref(),
+                key,
+            )
         })
         .await
-        .map_err(|e| e.to_string())?;
-        result
+        .map_err(|e| e.to_string())?
     }
 
     async fn rpc(&self, body: Body) -> Result<Reply, String> {

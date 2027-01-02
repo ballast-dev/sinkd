@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "src/reflect-bind",
-    "src/reflect-jobs",
     "src/proto",
     "src/core",
     "src/engine",

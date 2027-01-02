@@ -1,4 +1,4 @@
-//! Hub: Zenoh for control, TCP for file bytes, libreflect on the socket.
+//! Hub: Zenoh for control, TCP for file bytes, engine transfer on the socket.
 
 mod web;
 
@@ -18,7 +18,6 @@ use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, Change, EntryInfo, HeadEvent,
     Reply, Request, TreeFile, WatchAnchor, WireEntry, VERSION,
 };
-use sinkd_reflect::{Opts, Side};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex};
@@ -1157,24 +1156,13 @@ async fn handle_data(
         staging,
     } = kind;
     log::debug!("{anchor_key}: transfer for {client_id}, client_sends={client_sends}");
-    let side = if client_sends {
-        Side::Receive
-    } else {
-        Side::Send
-    };
-    let opts = Opts {
-        delete,
-        update_only,
-    };
     let transfer_dir = if staging {
-        let stage = dir.join(".sinkd").join("stage");
-        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-        stage
+        sinkd_engine::prepare_hub_stage(&dir)?
     } else {
         dir.clone()
     };
     if staging && client_sends {
-        sinkd_reflect::seed_delta(&dir, &transfer_dir, &paths)?;
+        sinkd_engine::seed_delta(&dir, &transfer_dir, &paths)?;
     }
     let rules = Rules::load(&transfer_dir, &ignore);
     let std_sock = sock.into_std().map_err(|e| e.to_string())?;
@@ -1182,17 +1170,16 @@ async fn handle_data(
     let _ = std_sock.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = std_sock.set_write_timeout(Some(Duration::from_secs(120)));
     let stats = tokio::task::spawn_blocking(move || {
-        sinkd_reflect::sync_socket_paths(
+        sinkd_engine::hub_transfer(
             &std_sock,
-            side,
-            &transfer_dir,
-            opts,
-            rules,
+            &dir,
+            staging,
+            client_sends,
+            delete,
+            update_only,
             &paths,
-            None,
-            None,
+            rules,
             key,
-            true,
         )
     })
     .await

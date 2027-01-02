@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sinkd_core::Rules;
-use sinkd_reflect_sys as sys;
+
+use crate::bind as sys;
 
 const OK: i32 = sys::reflect_code_REFLECT_OK.cast_signed();
 const IDLE: i32 = sys::reflect_code_REFLECT_JOB_IDLE.cast_signed();
@@ -100,7 +101,7 @@ pub struct Opts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
+pub enum TransferSide {
     /// This process reads the tree and writes the protocol.
     Send,
     /// This process reads the protocol and writes the tree.
@@ -193,12 +194,13 @@ impl Job {
         }
     }
 
-    fn opts(options: Opts, gitignore: bool) -> sys::reflect_opts {
+    fn opts(options: Opts) -> sys::reflect_opts {
         let mut opts = unsafe { sys::reflect_default_opts() };
         opts.run.delete_mode = i32::from(options.delete);
         opts.run.update_only = i32::from(options.update_only);
         opts.tree.recurse = sys::reflect_recurse_REFLECT_RECURSE_ON;
-        opts.filters.honor_gitignore = i32::from(gitignore);
+        // Socket jobs use sinkd Rules. libreflect must not apply .gitignore itself.
+        opts.filters.honor_gitignore = 0;
         opts
     }
 
@@ -236,28 +238,19 @@ impl Job {
     }
 
     /// `sources` are local trees. A directory gets a trailing slash so its contents land in `dest`.
+    #[cfg(test)]
     pub fn open_paths(
         options: Opts,
         sources: &[impl AsRef<Path>],
         dest: &Path,
         rules: Rules,
     ) -> Result<Self, String> {
-        Self::open_paths_with(options, sources, dest, rules, false)
-    }
-
-    fn open_paths_with(
-        options: Opts,
-        sources: &[impl AsRef<Path>],
-        dest: &Path,
-        rules: Rules,
-        gitignore: bool,
-    ) -> Result<Self, String> {
         ensure_init()?;
         let mut job = Self::blank(rules);
         let src = c_sources(sources)?;
         let dst = CString::new(dest.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let ptrs: Vec<*const c_char> = src.iter().map(|s| s.as_ptr()).collect();
-        let opts = Self::opts(options, gitignore);
+        let opts = Self::opts(options);
         let result = unsafe {
             sys::reflect_job_init(
                 &raw mut job.raw,
@@ -277,7 +270,7 @@ impl Job {
 
     pub fn open_fd(
         options: Opts,
-        side: Side,
+        side: TransferSide,
         dir: &Path,
         in_fd: i32,
         out_fd: i32,
@@ -285,9 +278,9 @@ impl Job {
     ) -> Result<Self, String> {
         ensure_init()?;
         let mut job = Self::blank(rules);
-        let mut opts = Self::opts(options, false);
+        let mut opts = Self::opts(options);
         let result = match side {
-            Side::Send => {
+            TransferSide::Send => {
                 let src = c_sources(std::slice::from_ref(&dir))?;
                 let ptrs: Vec<*const c_char> = src.iter().map(|s| s.as_ptr()).collect();
                 let result = unsafe {
@@ -305,7 +298,7 @@ impl Job {
                 job.kept = src;
                 result
             }
-            Side::Receive => {
+            TransferSide::Receive => {
                 let dst =
                     CString::new(dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
                 let partial = dir
@@ -381,6 +374,7 @@ fn c_sources(sources: &[impl AsRef<Path>]) -> Result<Vec<CString>, String> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn sync_paths(
     options: Opts,
     sources: &[impl AsRef<Path>],
@@ -390,7 +384,7 @@ pub fn sync_paths(
     Job::open_paths(options, sources, dest, rules)?.run()
 }
 
-/// Cooperative cancel for one `sync_socket` job. Safe to call from another thread.
+/// Cooperative cancel for one socket job. Safe to call from another thread.
 #[derive(Clone, Default)]
 pub struct Cancel {
     flag: Arc<AtomicBool>,
@@ -437,37 +431,25 @@ impl Cancel {
     }
 }
 
+#[cfg(test)]
 pub fn sync_socket(
     socket: &std::net::TcpStream,
-    side: Side,
+    side: TransferSide,
     dir: &Path,
     options: Opts,
     rules: Rules,
     progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
-) -> Result<Stats, String> {
-    sync_socket_with(socket, side, dir, options, rules, progress, None)
-}
-
-pub fn sync_socket_with(
-    socket: &std::net::TcpStream,
-    side: Side,
-    dir: &Path,
-    options: Opts,
-    rules: Rules,
-    progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
-    cancel: Option<&Cancel>,
 ) -> Result<Stats, String> {
     sync_socket_keyed(
-        socket, side, dir, options, rules, progress, cancel, None, false,
+        socket, side, dir, options, rules, progress, None, None, false,
     )
 }
 
-/// Same as [`sync_socket_with`], sealing the socket with AEGIS when `key` is set.
-/// `from_server` is true on the hub.
+/// Seal the socket with AEGIS when `key` is set. `from_server` is true on the hub.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_socket_keyed(
     socket: &std::net::TcpStream,
-    side: Side,
+    side: TransferSide,
     dir: &Path,
     options: Opts,
     rules: Rules,
@@ -509,7 +491,7 @@ pub fn seed_delta(live: &Path, dest: &Path, paths: &[String]) -> Result<(), Stri
 #[allow(clippy::too_many_arguments)]
 pub fn sync_socket_paths(
     socket: &std::net::TcpStream,
-    side: Side,
+    side: TransferSide,
     dir: &Path,
     options: Opts,
     rules: Rules,
@@ -598,15 +580,6 @@ impl Drop for Seal {
     }
 }
 
-/// One-shot SSH transfer. `remote` is `user@host:/path`.
-///
-/// The filter callback never reaches the remote receiver, so `.gitignore` is also
-/// handed to libreflect, which sends it on the wire and protects remote ignored
-/// paths from `delete`. That also skips `.git/`.
-pub fn sync_ssh(local: &Path, remote: &str, options: Opts, rules: Rules) -> Result<Stats, String> {
-    Job::open_paths_with(options, &[local], Path::new(remote), rules, true)?.run()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -643,10 +616,10 @@ mod tests {
         let dst = dst.to_path_buf();
         let recv = thread::spawn(move || {
             let (sock, _) = listener.accept().unwrap();
-            sync_socket(&sock, Side::Receive, &dst, opts, recv_rules, None)
+            sync_socket(&sock, TransferSide::Receive, &dst, opts, recv_rules, None)
         });
         let sock = TcpStream::connect(addr).unwrap();
-        let sent = sync_socket(&sock, Side::Send, src, opts, send_rules, None).expect("send");
+        let sent = sync_socket(&sock, TransferSide::Send, src, opts, send_rules, None).expect("send");
         drop(sock);
         let got = recv.join().unwrap().expect("receive");
         (sent, got)
@@ -688,7 +661,7 @@ mod tests {
             let (sock, _) = listener.accept().unwrap();
             sync_socket_keyed(
                 &sock,
-                Side::Receive,
+                TransferSide::Receive,
                 &recv_dst,
                 opts,
                 Rules::default(),
@@ -702,7 +675,7 @@ mod tests {
         let sock = TcpStream::connect(addr).unwrap();
         sync_socket_keyed(
             &sock,
-            Side::Send,
+            TransferSide::Send,
             src,
             opts,
             Rules::default(),
@@ -733,7 +706,7 @@ mod tests {
             let (sock, _) = listener.accept().unwrap();
             sync_socket_keyed(
                 &sock,
-                Side::Receive,
+                TransferSide::Receive,
                 &recv_dst,
                 opts,
                 Rules::default(),
@@ -746,7 +719,7 @@ mod tests {
         let sock = TcpStream::connect(addr).unwrap();
         sync_socket_keyed(
             &sock,
-            Side::Send,
+            TransferSide::Send,
             &src,
             opts,
             Rules::default(),
@@ -779,7 +752,7 @@ mod tests {
             let (sock, _) = listener.accept().unwrap();
             sync_socket(
                 &sock,
-                Side::Receive,
+                TransferSide::Receive,
                 &recv_dst,
                 opts,
                 Rules::default(),
@@ -790,7 +763,7 @@ mod tests {
         // shortcut: libreflect 0.2.5 never calls this on an fd job. The hook is still armed.
         sync_socket(
             &sock,
-            Side::Send,
+            TransferSide::Send,
             &src,
             opts,
             Rules::default(),

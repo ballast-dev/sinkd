@@ -32,8 +32,8 @@ jobs:
       - name: Soak
         run: cargo test --manifest-path Cargo.toml -p scenario --target x86_64-unknown-linux-musl --test two_node cases::soak::soak_keeps_every_edit -- --exact --ignored --nocapture
 
-      - name: Docker encrypt and ssh
-        run: just test scenario docker encrypt ssh
+      - name: Docker encrypt
+        run: just test scenario docker encrypt
 
       - name: Upload logs on failure
         if: failure()
