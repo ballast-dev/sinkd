@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -38,16 +39,46 @@ pub struct Index {
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanReport {
-    pub skipped_non_utf8: Vec<PathBuf>,
+    /// Relative paths that could not be read, with why. Everything below one is unknown too.
+    /// `""` is the folder itself.
+    pub unreadable: BTreeMap<String, String>,
     pub hashed: usize,
 }
 
-impl Index {
-    pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
+impl ScanReport {
+    /// True when acting on `path` could change something the scan did not see:
+    /// it is unreadable, is inside an unreadable folder, or holds one.
+    #[must_use]
+    pub fn blocks(&self, path: &str) -> bool {
+        self.unreadable
+            .keys()
+            .any(|seen| within(path, seen) || within(seen, path))
+    }
+
+    /// One line for the status row.
+    #[must_use]
+    pub fn summary(&self) -> Option<String> {
+        let (path, why) = self.unreadable.iter().next()?;
+        let more = match self.unreadable.len() - 1 {
+            0 => String::new(),
+            n => format!(" (and {n} more)"),
         };
-        postcard::from_bytes(&bytes).unwrap_or_default()
+        Some(format!("cannot read {path:?}: {why}{more}"))
+    }
+}
+
+fn within(path: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl Index {
+    /// Empty when there is no index yet. An index that cannot be used is an error:
+    /// treating it as empty would forget what both sides agreed on.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        load_state(path)
     }
 
     pub fn store(&self, path: &Path) -> Result<(), String> {
@@ -69,6 +100,18 @@ pub fn index_path(state: &Path, anchor_key: &str) -> PathBuf {
     state.join("index").join(anchor_key)
 }
 
+pub(crate) fn load_state<T>(path: &Path) -> Result<T, String>
+where
+    T: Default + serde::de::DeserializeOwned,
+{
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    postcard::from_bytes(&bytes).map_err(|err| format!("{}: {err}", path.display()))
+}
+
 pub fn scan(
     root: &Path,
     previous: &Index,
@@ -77,7 +120,15 @@ pub fn scan(
 ) -> (Index, ScanReport) {
     let mut next = Index::default();
     let mut report = ScanReport::default();
+    for (dir, why) in rules.unreadable() {
+        report.unreadable.insert(dir.clone(), why.clone());
+    }
     walk(root, root, previous, rules, now_ms, &mut next, &mut report);
+    for (path, item) in &previous.files {
+        if report.unreadable.keys().any(|dir| within(path, dir)) {
+            next.files.insert(path.clone(), item.clone());
+        }
+    }
     (next, report)
 }
 
@@ -90,35 +141,58 @@ fn walk(
     next: &mut Index,
     report: &mut ScanReport,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let here = relative(root, dir);
+    if report.unreadable.contains_key(&here) {
         return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing folder below the root was deleted. A missing root is never a delete.
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !here.is_empty() => return,
+        Err(err) => {
+            report.unreadable.insert(here, err.to_string());
+            return;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                report.unreadable.insert(here.clone(), err.to_string());
+                continue;
+            }
+        };
         let name = entry.file_name();
+        let path = entry.path();
+        let rel = relative(root, &path);
         let Some(name) = name.to_str() else {
-            report.skipped_non_utf8.push(entry.path());
+            report
+                .unreadable
+                .insert(rel, "the name is not UTF-8".into());
             continue;
         };
         if name == ".sinkd" || name.contains(".sinkd-conflict-") {
             continue;
         }
-        let path = entry.path();
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
         if safe_rel(&rel).is_err() {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) => {
+                note_error(report, rel, &err);
+                continue;
+            }
         };
         if kind.is_dir() {
             if rules.ignored(&rel, true) && !rules.descend(&rel) {
                 continue;
             }
-            if let Ok(item) = index_one(&path, previous.files.get(&rel), now_ms, report) {
-                next.files.insert(rel.clone(), item);
+            match index_one(&path, previous.files.get(&rel), now_ms, report) {
+                Ok(item) => {
+                    next.files.insert(rel, item);
+                }
+                Err(err) => note_error(report, rel, &err),
             }
             walk(root, &path, previous, rules, now_ms, next, report);
             continue;
@@ -129,9 +203,25 @@ fn walk(
         if rules.ignored(&rel, false) {
             continue;
         }
-        if let Ok(item) = index_one(&path, previous.files.get(&rel), now_ms, report) {
-            next.files.insert(rel, item);
+        match index_one(&path, previous.files.get(&rel), now_ms, report) {
+            Ok(item) => {
+                next.files.insert(rel, item);
+            }
+            Err(err) => note_error(report, rel, &err),
         }
+    }
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn note_error(report: &mut ScanReport, rel: String, err: &io::Error) {
+    if err.kind() != io::ErrorKind::NotFound {
+        report.unreadable.insert(rel, err.to_string());
     }
 }
 
@@ -140,18 +230,21 @@ fn index_one(
     previous: Option<&Indexed>,
     now_ms: i64,
     report: &mut ScanReport,
-) -> Result<Indexed, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+) -> io::Result<Indexed> {
+    let meta = fs::symlink_metadata(path)?;
     let stat = stat_key(&meta);
     let mtime_ms = ns_to_ms(stat.mtime_ns);
     let ctime_ms = ns_to_ms(stat.ctime_ns);
     let recent = (now_ms - mtime_ms).abs() <= RECENT_MS || (now_ms - ctime_ms).abs() <= RECENT_MS;
     let reuse = previous.is_some_and(|old| old.stat == stat && !old.rehash);
     let entry = if reuse {
+        if meta.is_file() {
+            fs::File::open(path)?;
+        }
         previous.expect("reuse").entry.clone()
     } else {
         report.hashed += 1;
-        entry_from_path(path).map_err(|e| e.to_string())?
+        entry_from_path(path)?
     };
     let edit_ms = previous
         .filter(|old| old.entry.hash == entry.hash && old.edit_ms != 0)

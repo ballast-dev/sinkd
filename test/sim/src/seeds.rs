@@ -314,8 +314,10 @@ fn run_seed(seed: u64, steps: usize) -> Result<(), String> {
                 world.pass(client, false);
             }
             4 => {
+                // A rebuilt hub: the folders and what it remembered about them.
                 let _ = fs::remove_dir_all(&world.hub_root);
                 fs::create_dir_all(&world.hub_root).unwrap();
+                let _ = fs::remove_dir_all(&world.store.state_dir);
                 world.head = 0;
                 world.id = format!("hub-{seed}-{step}");
                 world.pass(client, false);

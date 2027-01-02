@@ -46,6 +46,12 @@ pub struct Staging {
 
 impl Staging {
     pub fn open(root: &Path) -> Result<Self, ApplyError> {
+        if !root.is_dir() {
+            return Err(ApplyError::Io(format!(
+                "{}: folder is missing",
+                root.display()
+            )));
+        }
         let dir = stage_dir(root);
         fs::create_dir_all(&dir)?;
         let gitignore = root.join(".sinkd").join(".gitignore");
@@ -122,9 +128,8 @@ pub fn swap_in(
     } else if live.symlink_metadata().is_ok() && expected_live.is_some() {
         // Exchange left the old live file at `staged` only when both existed.
     }
-    let actual = entry_from_path(&displaced).ok();
-    if let (Some(expected), Some(actual)) = (expected_live, actual.as_ref()) {
-        if !expected.same_content(actual) {
+    if let Some(expected) = expected_live.filter(|_| displaced.symlink_metadata().is_ok()) {
+        if !entry_from_path(&displaced).is_ok_and(|actual| expected.same_content(&actual)) {
             // Put the unexpected file back and ask the caller to replan.
             let _ = exchange_or_rename(&displaced, &live);
             return Err(ApplyError::Displaced {
@@ -179,8 +184,8 @@ pub fn recheck_displaced(root: &Path, items: &[Displaced]) -> Result<Vec<String>
         let actual = entry_from_path(&item.staged).ok();
         let changed = match (&item.expected, &actual) {
             (Some(expected), Some(actual)) => !expected.same_content(actual),
-            (None, Some(_)) => true,
-            _ => false,
+            // Nothing that cannot be read is thrown away.
+            (_, None) | (None, Some(_)) => true,
         };
         if changed {
             let live = root.join(&item.path);
@@ -462,5 +467,22 @@ mod tests {
         let err = swap_in(&staging, "a.txt", Some(&scanned)).unwrap_err();
         assert!(matches!(err, ApplyError::Displaced { .. }));
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"raced");
+    }
+
+    #[test]
+    fn a_displaced_file_that_cannot_be_read_is_not_thrown_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"live").unwrap();
+        let displaced = tmp.path().join("displaced");
+        fs::write(&displaced, b"old").unwrap();
+        fs::set_permissions(&displaced, fs::Permissions::from_mode(0o000)).unwrap();
+        let item = Displaced {
+            path: "a.txt".into(),
+            staged: displaced.clone(),
+            expected: Some(Entry::file(hash_bytes(b"old"), 3, false)),
+        };
+        recheck_displaced(tmp.path(), &[item]).unwrap();
+        assert!(displaced.exists());
     }
 }

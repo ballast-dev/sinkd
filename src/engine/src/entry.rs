@@ -92,7 +92,10 @@ pub fn entry_from_path(path: &Path) -> io::Result<Entry> {
     let exec = is_exec(&meta);
     if meta.file_type().is_symlink() {
         let target = fs::read_link(path)?;
-        return Ok(Entry::symlink(target.to_string_lossy().into_owned()));
+        let target = target.into_os_string().into_string().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "the link target is not UTF-8")
+        })?;
+        return Ok(Entry::symlink(target));
     }
     if meta.is_dir() {
         return Ok(Entry::dir());

@@ -9,6 +9,7 @@ use crate::apply::{cleanup_staging, materialize, rename_exchange, stage_dir, Sta
 use crate::clock::{wall_ms_now, Clock};
 use crate::entry::{entry_from_path, Entry};
 use crate::index::{index_path, scan, Index};
+use std::io::ErrorKind;
 use crate::journal::{commit_journal_path, CommitJournal, CommitOp};
 use crate::path::safe_rel;
 use crate::{CommitReply, PushChange, TreeFile, TreeReply};
@@ -34,9 +35,36 @@ impl HubStore {
         self.sync_root.join(anchor_key)
     }
 
+    /// Create the folder of a new anchor. One that was indexed before and is gone
+    /// stays gone: an empty stand-in would tell every client to delete its copy.
+    pub fn ensure_folder(&self, anchor_key: &str) -> Result<(), String> {
+        let root = self.folder(anchor_key);
+        if root.is_dir() {
+            return Ok(());
+        }
+        if index_path(&self.state_dir, anchor_key)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("the hub copy of {anchor_key} is missing"));
+        }
+        fs::create_dir_all(&root).map_err(|e| e.to_string())
+    }
+
+    /// Drop what was indexed for a folder that no longer exists as an anchor.
+    pub fn forget(&self, anchor_key: &str) -> Result<(), String> {
+        match fs::remove_file(index_path(&self.state_dir, anchor_key)) {
+            // A directory here belongs to anchors nested under this key.
+            Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => {
+                Err(e.to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn recover(&self, anchor_key: &str) -> Result<(), String> {
         let path = commit_journal_path(&self.state_dir, anchor_key);
-        let Some(journal) = CommitJournal::load(&path) else {
+        let Some(journal) = CommitJournal::load(&path)? else {
             return Ok(());
         };
         self.finish_commit(&journal)?;
@@ -60,7 +88,7 @@ impl HubStore {
             });
         }
         let root = self.folder(anchor_key);
-        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        self.ensure_folder(anchor_key)?;
         // Scenario tests write `anchor_key millis` here so one slow scan can be observed.
         if let Ok(text) = fs::read_to_string(self.state_dir.join("scan-hold")) {
             let mut parts = text.split_whitespace();
@@ -71,13 +99,22 @@ impl HubStore {
             }
         }
         let index_file = index_path(&self.state_dir, anchor_key);
-        let previous = Index::load(&index_file);
-        let (index, _) = scan(
+        let previous = Index::load(&index_file)?;
+        let (index, report) = scan(
             &root,
             &previous,
             &sinkd_core::Rules::load(&root, &[]),
             clock.wall_ms(),
         );
+        // The old entry stands in for what cannot be read now. With none, any tree
+        // sent would say the path does not exist.
+        if let Some((path, why)) = report
+            .unreadable
+            .iter()
+            .find(|(path, _)| !previous.files.contains_key(*path))
+        {
+            return Err(format!("the hub cannot read {anchor_key}/{path}: {why}"));
+        }
         index.store(&index_file)?;
         let files = index
             .files
@@ -147,19 +184,25 @@ impl HubStore {
         changes: &[PushChange],
     ) -> Result<Vec<String>, String> {
         let root = self.folder(anchor_key);
-        let index = Index::load(&index_path(&self.state_dir, anchor_key));
+        let index = Index::load(&index_path(&self.state_dir, anchor_key))?;
         let mut rejected = Vec::new();
         for change in changes {
             safe_rel(&change.path)?;
             let live = root.join(&change.path);
-            let current = if live.symlink_metadata().is_ok() {
-                index
-                    .files
-                    .get(&change.path)
-                    .map(|item| item.entry.hash)
-                    .or_else(|| entry_from_path(&live).ok().map(|entry| entry.hash))
-            } else {
-                None
+            let unreadable =
+                |err: std::io::Error| format!("the hub cannot read {}: {err}", change.path);
+            let current = match live.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.is_file() {
+                        fs::File::open(&live).map_err(unreadable)?;
+                    }
+                    Some(match index.files.get(&change.path) {
+                        Some(item) => item.entry.hash,
+                        None => entry_from_path(&live).map_err(unreadable)?.hash,
+                    })
+                }
+                Err(err) if is_absent(&err) => None,
+                Err(err) => return Err(unreadable(err)),
             };
             if current != change.base && current != change.new.as_ref().map(|entry| entry.hash) {
                 rejected.push(change.path.clone());
@@ -225,8 +268,10 @@ impl HubStore {
         };
         let journal_path = commit_journal_path(&self.state_dir, anchor_key);
         journal.store(&journal_path)?;
-        self.finish_commit(&journal)?;
+        // A failed publish leaves the live folder as it was, so there is nothing to replay.
+        let finished = self.finish_commit(&journal);
         CommitJournal::clear(&journal_path);
+        finished?;
         self.refresh_index(anchor_key)?;
         self.stamp_edits(anchor_key, changes)?;
         Ok(CommitReply::Committed {
@@ -236,7 +281,7 @@ impl HubStore {
 
     fn stamp_edits(&self, anchor_key: &str, changes: &[PushChange]) -> Result<(), String> {
         let index_file = index_path(&self.state_dir, anchor_key);
-        let mut index = Index::load(&index_file);
+        let mut index = Index::load(&index_file)?;
         let now = wall_ms_now();
         for change in changes {
             if change.new.is_none() {
@@ -254,7 +299,7 @@ impl HubStore {
             return Err("bad anchor".into());
         }
         let root = self.folder(&journal.anchor_key);
-        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        self.ensure_folder(&journal.anchor_key)?;
         let next = publish_dir(&self.sync_root, &journal.anchor_key);
         if next.exists() {
             fs::remove_dir_all(&next).map_err(|e| e.to_string())?;
@@ -263,15 +308,16 @@ impl HubStore {
         apply_ops(&next, journal)?;
         cleanup_staging(&next).map_err(|e| e.to_string())?;
         rename_exchange(&next, &root).map_err(|e| e.to_string())?;
-        fs::remove_dir_all(&next).map_err(|e| e.to_string())?;
-        cleanup_staging(&root).map_err(|e| e.to_string())?;
+        // The commit is live now. Leftovers are cleared by the next one.
+        let _ = fs::remove_dir_all(&next);
+        let _ = cleanup_staging(&root);
         Ok(())
     }
 
     fn refresh_index(&self, anchor_key: &str) -> Result<(), String> {
         let root = self.folder(anchor_key);
         let index_file = index_path(&self.state_dir, anchor_key);
-        let previous = Index::load(&index_file);
+        let previous = Index::load(&index_file)?;
         let (index, _) = scan(
             &root,
             &previous,
@@ -293,8 +339,8 @@ impl HubStore {
         cleanup_staging(&self.folder(anchor_key)).map_err(|e| e.to_string())
     }
 
-    pub fn live_map(&self, anchor_key: &str) -> BTreeMap<String, Entry> {
-        Index::load(&index_path(&self.state_dir, anchor_key)).entries()
+    pub fn live_map(&self, anchor_key: &str) -> Result<BTreeMap<String, Entry>, String> {
+        Ok(Index::load(&index_path(&self.state_dir, anchor_key))?.entries())
     }
 }
 
@@ -334,35 +380,65 @@ fn publish_dir(sync_root: &Path, anchor_key: &str) -> PathBuf {
 
 fn apply_ops(root: &Path, journal: &CommitJournal) -> Result<(), String> {
     let staging = stage_dir(root);
-    for op in &journal.ops {
+    let mut ops: Vec<&CommitOp> = journal.ops.iter().collect();
+    // Deletes first and deepest first, so a folder is empty by the time it is removed.
+    ops.sort_by(|a, b| match (a.delete, b.delete) {
+        (true, true) => b.path.cmp(&a.path),
+        (false, false) => a.path.cmp(&b.path),
+        (a_delete, b_delete) => b_delete.cmp(&a_delete),
+    });
+    for op in ops {
         safe_rel(&op.path)?;
         let live = root.join(&op.path);
+        let failed = |err: std::io::Error| format!("{}: {err}", op.path);
+        let present = match live.symlink_metadata() {
+            Ok(meta) => Some(meta),
+            Err(err) if is_absent(&err) => None,
+            Err(err) => return Err(failed(err)),
+        };
         if op.delete {
-            if live.is_dir() {
-                let _ = fs::remove_dir(&live);
+            let Some(meta) = present else { continue };
+            let removed = if meta.is_dir() {
+                fs::remove_dir(&live)
             } else {
-                let _ = fs::remove_file(&live);
+                fs::remove_file(&live)
+            };
+            match removed {
+                Ok(()) => {}
+                // It holds something the writer never listed. Keep the folder.
+                Err(err) if err.kind() == ErrorKind::DirectoryNotEmpty => {}
+                Err(err) => return Err(failed(err)),
             }
             continue;
         }
         let staged = staging.join(&op.path);
-        if staged.symlink_metadata().is_err() {
+        let staged_meta = match staged.symlink_metadata() {
+            Ok(meta) => meta,
+            // Already applied, or the live copy matched and nothing was sent.
+            Err(err) if is_absent(&err) && present.is_some() => continue,
+            Err(err) => return Err(failed(err)),
+        };
+        if staged_meta.is_dir() {
+            if present.as_ref().is_some_and(|meta| !meta.is_dir()) {
+                fs::remove_file(&live).map_err(failed)?;
+            }
+            fs::create_dir_all(&live).map_err(failed)?;
             continue;
         }
         if let Some(parent) = live.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            fs::create_dir_all(parent).map_err(failed)?;
         }
-        if live.symlink_metadata().is_ok() {
-            if live.is_dir() && !live.is_symlink() {
-                let _ = fs::remove_dir_all(&live);
-            } else {
-                let _ = fs::remove_file(&live);
-            }
+        if present.is_some_and(|meta| meta.is_dir()) {
+            fs::remove_dir_all(&live).map_err(failed)?;
         }
         flush(&staged)?;
-        fs::rename(&staged, &live).map_err(|e| e.to_string())?;
+        fs::rename(&staged, &live).map_err(failed)?;
     }
     Ok(())
+}
+
+fn is_absent(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn snapshot_tree(from: &Path, to: &Path) -> Result<(), String> {

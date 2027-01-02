@@ -2,6 +2,7 @@
 //! A later `!` puts a child back, even when a parent directory was excluded.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -16,19 +17,27 @@ struct Pat {
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     pats: Vec<Pat>,
+    unreadable: Vec<(String, String)>,
 }
 
 impl Rules {
     #[must_use]
     pub fn load(root: &Path, extra: &[String]) -> Self {
         let mut pats = Vec::new();
-        collect(root, root, &mut pats);
+        let mut unreadable = Vec::new();
+        collect(root, root, &mut pats, &mut unreadable);
         for line in extra {
             if let Some(pat) = parse_line(line, "") {
                 pats.push(pat);
             }
         }
-        Self { pats }
+        Self { pats, unreadable }
+    }
+
+    /// Folders whose `.gitignore` could not be read, with why. What they exclude is unknown.
+    #[must_use]
+    pub fn unreadable(&self) -> &[(String, String)] {
+        &self.unreadable
     }
 
     /// True when the last matching pattern excludes `rel` (relative, `/` separators).
@@ -60,18 +69,34 @@ impl Rules {
     }
 }
 
-fn collect(root: &Path, dir: &Path, pats: &mut Vec<Pat>) {
+fn collect(
+    root: &Path,
+    dir: &Path,
+    pats: &mut Vec<Pat>,
+    unreadable: &mut Vec<(String, String)>,
+) {
     let base = dir
         .strip_prefix(root)
         .unwrap_or(Path::new(""))
         .to_string_lossy()
         .replace('\\', "/");
-    if let Ok(text) = fs::read_to_string(dir.join(".gitignore")) {
-        for line in text.lines() {
-            if let Some(pat) = parse_line(line, &base) {
-                pats.push(pat);
+    match fs::read(dir.join(".gitignore")) {
+        Ok(bytes) => {
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if let Some(pat) = parse_line(line, &base) {
+                    pats.push(pat);
+                }
             }
         }
+        // `NotADirectory`: `dir` itself is gone or was replaced.
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+            ) => {}
+        // A folder that cannot be listed is reported by the scan itself.
+        Err(err) if dir.read_dir().is_ok() => unreadable.push((base.clone(), err.to_string())),
+        Err(_) => {}
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -87,7 +112,7 @@ fn collect(root: &Path, dir: &Path, pats: &mut Vec<Pat>) {
     }
     kids.sort();
     for kid in kids {
-        collect(root, &kid, pats);
+        collect(root, &kid, pats, unreadable);
     }
 }
 
@@ -230,6 +255,7 @@ mod tests {
                 .iter()
                 .filter_map(|line| parse_line(line, ""))
                 .collect(),
+            ..Rules::default()
         }
     }
 

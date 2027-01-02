@@ -9,7 +9,7 @@ use crate::apply::{
 };
 use crate::clock::{edit_age_ms, Clock};
 use crate::entry::{Entry, Kind};
-use crate::index::{changed, index_path, scan, Index};
+use crate::index::{changed, index_path, scan, Index, ScanReport};
 use crate::journal::{journal_path, EditJournal};
 use crate::plan::{plan, Action};
 use crate::{CommitReply, Link, Probe, PushChange, TreeReply};
@@ -32,6 +32,8 @@ pub struct PassReport {
     pub pushed: usize,
     pub conflicts: usize,
     pub churn: Vec<String>,
+    /// Set when some paths could not be read. They were left alone on both sides.
+    pub unreadable: Option<String>,
     pub idle: bool,
 }
 
@@ -40,11 +42,20 @@ impl ClientPass<'_> {
     pub fn note_local(&self) -> Result<(), String> {
         let index_file = index_path(&self.state, &self.anchor_key);
         let journal_file = journal_path(&self.state, &self.anchor_key);
-        let mut journal = EditJournal::load(&journal_file);
-        let previous = Index::load(&index_file);
-        let (local_index, _) = scan(&self.root, &previous, &self.rules, self.clock.wall_ms());
+        let mut journal = EditJournal::load(&journal_file)?;
+        let previous = Index::load(&index_file)?;
+        let (local_index, _) = self.scan_folder(&previous)?;
         note_edits(&previous, &local_index, &mut journal, self.clock);
         journal.store(&journal_file)
+    }
+
+    /// Fails when the folder itself is missing or unreadable.
+    fn scan_folder(&self, previous: &Index) -> Result<(Index, ScanReport), String> {
+        let (index, report) = scan(&self.root, previous, &self.rules, self.clock.wall_ms());
+        match report.unreadable.get("") {
+            Some(why) => Err(format!("cannot read {}: {why}", self.root.display())),
+            None => Ok((index, report)),
+        }
     }
 
     pub fn run(
@@ -59,9 +70,9 @@ impl ClientPass<'_> {
         displaced.clear();
         let index_file = index_path(&self.state, &self.anchor_key);
         let journal_file = journal_path(&self.state, &self.anchor_key);
-        let mut journal = EditJournal::load(&journal_file);
-        let previous = Index::load(&index_file);
-        let (local_index, _) = scan(&self.root, &previous, &self.rules, self.clock.wall_ms());
+        let mut journal = EditJournal::load(&journal_file)?;
+        let previous = Index::load(&index_file)?;
+        let (local_index, scanned) = self.scan_folder(&previous)?;
         note_edits(&previous, &local_index, &mut journal, self.clock);
         journal.store(&journal_file)?;
 
@@ -82,6 +93,7 @@ impl ClientPass<'_> {
             local_index.store(&index_file)?;
             return Ok(PassReport {
                 idle: true,
+                unreadable: scanned.summary(),
                 ..PassReport::default()
             });
         }
@@ -117,13 +129,17 @@ impl ClientPass<'_> {
         let base = previous.entries();
         let local = local_index.entries();
         let local_ages = ages_for(&local_index, &journal, self.clock);
-        let items = plan(&base, &local, &hub_files, &local_ages, &hub_ages);
+        let mut items = plan(&base, &local, &hub_files, &local_ages, &hub_ages);
+        items.retain(|item| !scanned.blocks(&item.path));
 
         let mut pulls = Vec::new();
         let mut pushes = Vec::new();
         let mut deletes = Vec::new();
         let mut keep_local = Vec::new();
-        let mut report = PassReport::default();
+        let mut report = PassReport {
+            unreadable: scanned.summary(),
+            ..PassReport::default()
+        };
         for item in items {
             match item.action {
                 Action::Keep => {}

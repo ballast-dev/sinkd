@@ -604,12 +604,10 @@ async fn open_transfer(
     };
     let head = anchor.generation;
     let dir = locked.sync_root.join(&key);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Err(Reply::Failed {
-            message: e.to_string(),
-        });
-    }
     let store = HubStore::new(locked.sync_root.clone(), locked.state_dir.clone());
+    if let Err(message) = store.ensure_folder(&key) {
+        return Err(Reply::Failed { message });
+    }
     let engine_changes: Vec<PushChange> = changes.iter().map(engine_change).collect();
     let need = if client_sends {
         store.needed(&key, &engine_changes)
@@ -759,6 +757,7 @@ async fn ensure_anchor(
     share: bool,
 ) -> Result<(), String> {
     let mut locked = hub.lock().await;
+    start_new_folder_fresh(&locked, key)?;
     locked
         .anchors
         .entry(key.to_string())
@@ -772,6 +771,15 @@ async fn ensure_anchor(
         });
     let sync_root = locked.sync_root.clone();
     save_anchors(&locked, &sync_root)
+}
+
+/// A folder registered for the first time has nothing agreed yet, whatever an
+/// older one of the same name left behind. Its new id makes clients merge.
+fn start_new_folder_fresh(hub: &Hub, key: &str) -> Result<(), String> {
+    if hub.anchors.contains_key(key) || hub.sync_root.join(key).is_dir() {
+        return Ok(());
+    }
+    HubStore::new(hub.sync_root.clone(), hub.state_dir.clone()).forget(key)
 }
 
 fn safe_rel(path: &str) -> Result<PathBuf, String> {
@@ -1258,6 +1266,9 @@ async fn set_watch(
         } else {
             anchor.path.clone()
         };
+        if let Err(message) = start_new_folder_fresh(&locked, key) {
+            return Reply::Failed { message };
+        }
         locked
             .anchors
             .entry(key.clone())
@@ -1352,6 +1363,7 @@ pub(crate) fn delete_hub_copy(hub: &mut Hub, key: &str) -> Result<(), String> {
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     }
+    HubStore::new(hub.sync_root.clone(), hub.state_dir.clone()).forget(key)?;
     let root = hub.sync_root.clone();
     save_anchors(hub, &root)
 }
@@ -1562,9 +1574,13 @@ mod watch_test {
         assert!(root.join("tony/abc/note.txt").exists());
 
         hub.watches.get_mut("dev").unwrap().keys.clear();
+        let index = sinkd_engine::index_path(&hub.state_dir, "tony/abc");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, []).unwrap();
         delete_hub_copy(&mut hub, "tony/abc").unwrap();
         assert!(!hub.anchors.contains_key("tony/abc"));
         assert!(!root.join("tony/abc").exists());
+        assert!(!index.exists());
 
         hub.anchors.insert(
             "tony/abc".into(),

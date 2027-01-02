@@ -19,7 +19,7 @@ pub use clock::{BootClock, Clock, FrozenClock};
 pub use entry::{entry_from_path as entry_from_path_for_sim, hash_bytes, hash_file, Entry, Kind};
 pub use hub::HubStore;
 pub use jobs::{Cancel, Opts, Stats, TransferSide};
-pub use journal::CommitJournal;
+pub use journal::{CommitJournal, CommitOp};
 pub use index::{index_path, scan, Index, ScanReport, StatKey};
 pub use journal::{EditJournal, EditStamp};
 pub use path::{safe_rel, write_through_symlink};

@@ -6033,6 +6033,7 @@ dependencies = [
  "sinkd-core",
  "sinkd-engine",
  "sinkd-proto",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "toml",
