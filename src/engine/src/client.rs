@@ -262,7 +262,13 @@ impl ClientPass<'_> {
             journal.clear(path);
         }
         journal.store(&journal_file)?;
-        let (after, _) = scan(&self.root, &local_index, &self.rules, self.clock.wall_ms());
+        let mut expected = local_index.clone();
+        for path in &pulls {
+            if let Some(entry) = hub_files.get(path) {
+                expected.expect(path, entry.clone());
+            }
+        }
+        let (after, _) = scan(&self.root, &expected, &self.rules, self.clock.wall_ms());
         agreed_index(
             &previous,
             &after,

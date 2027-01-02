@@ -79,7 +79,8 @@ impl Staging {
     }
 
     pub fn verify(&self, rel: &str, expected: &Entry) -> Result<(), ApplyError> {
-        let got = entry_at(&self.stage, rel)?;
+        let mut got = entry_at(&self.stage, rel)?;
+        settle_exec(&self.stage, Path::new(rel), &mut got, expected)?;
         if got.same_content(expected) {
             Ok(())
         } else {
@@ -273,17 +274,53 @@ pub(crate) fn materialize(
     Ok(())
 }
 
-fn set_exec(file: &File, exec: bool) -> io::Result<()> {
+/// Set the executable bit. `false` means the filesystem will not hold it.
+fn set_exec(file: &File, exec: bool) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = file.metadata()?.permissions();
-    let mut mode = perms.mode();
-    if exec {
-        mode |= 0o111;
-    } else {
-        mode &= !0o111;
+    let mode = perms.mode();
+    if (mode & 0o111 != 0) == exec {
+        return Ok(true);
     }
-    perms.set_mode(mode);
-    file.set_permissions(perms)
+    perms.set_mode(if exec { mode | 0o111 } else { mode & !0o111 });
+    match file.set_permissions(perms) {
+        // Some filesystems accept the change and drop it.
+        Ok(()) => Ok((file.metadata()?.permissions().mode() & 0o111 != 0) == exec),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EPERM | libc::ENOTSUP | libc::ENOSYS)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Give the received file at `rel` the wanted bit. Where that is refused the file
+/// is kept, and the wanted bit still stands for it.
+fn settle_exec(root: &Root, rel: &Path, got: &mut Entry, want: &Entry) -> io::Result<()> {
+    if got.kind == Kind::File && got.exec != want.exec {
+        set_exec(&root.open_file(rel)?, want.exec)?;
+        got.exec = want.exec;
+    }
+    Ok(())
+}
+
+/// Whether files under `root` keep the executable bit they are given. Asked of a
+/// throwaway file; `true` when it cannot be asked.
+pub(crate) fn holds_exec(root: &Root) -> bool {
+    let probe = || -> io::Result<bool> {
+        let own = root.create_dir_all(".sinkd")?;
+        let file = own.create_file("mode-probe")?;
+        let held = set_exec(&file, true)? && set_exec(&file, false)?;
+        own.remove_file("mode-probe")?;
+        Ok(held)
+    };
+    let held = probe().unwrap_or(true);
+    let _ = root.remove_dir(".sinkd");
+    held
 }
 
 fn is_absent(err: &io::Error) -> bool {

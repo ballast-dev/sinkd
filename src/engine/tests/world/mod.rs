@@ -85,8 +85,10 @@ impl Link for World {
             let from = self.hub(path);
             if let Ok(target) = fs::read_link(&from) {
                 std::os::unix::fs::symlink(target, to).map_err(|e| e.to_string())?;
-            } else {
-                fs::copy(from, to).map_err(|e| e.to_string())?;
+            } else if fs::copy(&from, &to).is_err() {
+                // The folder refused the mode; libreflect keeps the file all the same.
+                fs::write(to, fs::read(from).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())

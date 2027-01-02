@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sinkd_core::{Meta, Root};
 
-use crate::entry::{entry_at, Entry};
+use crate::apply::holds_exec;
+use crate::entry::{entry_at, Entry, Kind};
 use crate::path::safe_rel;
 
 const RECENT_MS: i64 = 2_000;
@@ -35,6 +36,29 @@ pub struct Indexed {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     pub files: BTreeMap<String, Indexed>,
+}
+
+impl Index {
+    /// This index with `entry` expected at `path`, for the scan that checks it landed.
+    pub(crate) fn expect(&mut self, path: &str, entry: Entry) {
+        let stat = StatKey {
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            inode: 0,
+        };
+        self.files.insert(
+            path.to_string(),
+            Indexed {
+                entry,
+                stat,
+                rehash: true,
+                mtime_ms: 0,
+                ctime_ms: 0,
+                edit_ms: 0,
+            },
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -124,7 +148,10 @@ pub fn scan(
         report.unreadable.insert(dir.clone(), why.clone());
     }
     match Root::open(root) {
-        Ok(top) => walk(&top, "", previous, rules, now_ms, &mut next, &mut report),
+        Ok(top) => {
+            walk(&top, "", previous, rules, now_ms, &mut next, &mut report);
+            keep_agreed_exec(&top, previous, &mut next);
+        }
         Err(err) => {
             report.unreadable.insert(String::new(), err.to_string());
         }
@@ -135,6 +162,25 @@ pub fn scan(
         }
     }
     (next, report)
+}
+
+/// A bit that differs from the agreed one is an edit only where files can hold it.
+fn keep_agreed_exec(top: &Root, previous: &Index, next: &mut Index) {
+    let mut differ: Vec<(&mut Indexed, bool)> = next
+        .files
+        .iter_mut()
+        .filter_map(|(path, item)| {
+            let old = &previous.files.get(path)?.entry;
+            let both_files = old.kind == Kind::File && item.entry.kind == Kind::File;
+            (both_files && old.exec != item.entry.exec).then_some((item, old.exec))
+        })
+        .collect();
+    if differ.is_empty() || holds_exec(top) {
+        return;
+    }
+    for (item, agreed) in &mut differ {
+        item.entry.exec = *agreed;
+    }
 }
 
 fn walk(
