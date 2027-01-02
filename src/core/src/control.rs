@@ -21,7 +21,10 @@ pub async fn serve(
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let _ = std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    if let Err(e) = std::fs::set_permissions(&path, mode) {
+        log::warn!("control socket {} is not private: {e}", path.display());
+    }
     log::info!("control socket {}", path.display());
     loop {
         tokio::select! {
@@ -60,7 +63,9 @@ pub async fn serve(
                             if !text.ends_with('\n') {
                                 text.push('\n');
                             }
-                            let _ = lines.write_all(text.as_bytes()).await;
+                            if let Err(e) = lines.write_all(text.as_bytes()).await {
+                                log::warn!("control status: {e}");
+                            }
                         }
                         "pause" => {
                             let _ = pause.send(true);

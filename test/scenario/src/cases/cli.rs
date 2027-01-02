@@ -89,3 +89,12 @@ fn control_characters_are_escaped_on_terminals() {
     let line = log.lines().find(|line| line.contains("watching")).unwrap();
     assert!(!line.contains('\u{1b}'), "{line:?}");
 }
+
+#[test]
+fn a_pair_code_that_cannot_be_saved_is_reported() {
+    let hub = Hub::start();
+    hub.dir("srv-state/pair_code");
+    let _cli = hub.client("cli", "~/sync");
+    let log = hub.output();
+    assert!(log.contains("pair code file"), "{log}");
+}

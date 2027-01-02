@@ -398,7 +398,9 @@ async fn handle_pair(
     };
     eprintln!("pair code {code} for user {}", printable(user.trim()));
     sd_status(&format!("pair code {code}"));
-    let _ = sinkd_core::write_pair_code(state, &code);
+    if let Err(e) = sinkd_core::write_pair_code(state, &code) {
+        log::warn!("pair code file: {e}");
+    }
     let _clear = ClearStatus;
     write_frame(&mut sock, b"ready").await?;
     let typed = String::from_utf8(read_frame(&mut sock).await?).map_err(|e| e.to_string())?;
