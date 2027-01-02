@@ -195,6 +195,8 @@ impl ClientPass<'_> {
                     Err(_) if vanished => missed.push(path.clone()),
                     Err(err) => return Err(err.to_string()),
                 }
+                // Nothing moves this copy out of staging, unlike a pulled one.
+                let _ = staging.stage().remove_file(path);
             }
             // Do not overwrite a hub copy that could not be kept first.
             pushes.retain(|path| !missed.contains(path));
@@ -211,6 +213,7 @@ impl ClientPass<'_> {
                 match staging.verify(path, expected) {
                     Ok(()) => {}
                     Err(_) if vanished => {
+                        let _ = staging.stage().remove_file(path);
                         missed.push(path.clone());
                         continue;
                     }
