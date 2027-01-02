@@ -10,4 +10,6 @@ mod cases {
     mod pair;
     mod soak;
     mod sync;
+    mod gaps;
+    mod process;
 }

@@ -17,6 +17,7 @@ pub struct ServerIdentity {
     pub key_pem: PathBuf,
 }
 
+#[derive(Clone)]
 pub struct ClientBundle {
     pub id: String,
     pub server_id: String,

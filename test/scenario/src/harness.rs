@@ -105,6 +105,16 @@ fn append(path: &Path) -> Stdio {
     Stdio::from(file)
 }
 
+fn hub_name_matches(path: &str, name: &str) -> bool {
+    if name.contains('/') {
+        path == name || path.ends_with(&format!("/{name}"))
+    } else {
+        Path::new(path)
+            .file_name()
+            .is_some_and(|file| file == name)
+    }
+}
+
 /// Every regular file under `root`, by path relative to it.
 pub fn files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
@@ -212,6 +222,24 @@ impl Hub {
 
     pub fn stop(&mut self) {
         self.server = None;
+    }
+
+    /// Freezes the hub process mid-transfer.
+    pub fn freeze(&self) {
+        self.hub_signal("-STOP");
+    }
+
+    pub fn thaw(&self) {
+        self.hub_signal("-CONT");
+    }
+
+    fn hub_signal(&self, signal: &str) {
+        let pid = self.server.as_ref().expect("running hub").0.id();
+        let status = Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status()
+            .expect("kill");
+        assert!(status.success(), "kill {signal} hub");
     }
 
     /// Starts the hub again on the same ports and directories.
@@ -354,12 +382,31 @@ impl Hub {
             self.report(clients)
         );
         // One pass may already be under way, so wait for the one after it.
+        // A long rescan leaves an idle client with no further pass; quiet idle counts.
+        let start = Instant::now();
+        let mut quiet_since = None;
         self.wait("clients did not settle", clients, || {
-            clients.iter().zip(&before).all(|(client, before)| {
+            let advanced = clients.iter().zip(&before).all(|(client, before)| {
                 let now = passes(client);
                 now.len() == before.len()
                     && now.iter().zip(before).all(|(now, old)| *now >= old + 2)
-            })
+            });
+            if advanced {
+                return true;
+            }
+            let idle = clients.iter().all(|client| {
+                client.anchors().is_some_and(|rows| {
+                    rows.iter()
+                        .all(|row| row["stage"].is_null() && row["error"].is_null())
+                })
+            });
+            if idle && start.elapsed() >= Duration::from_millis(1200) {
+                let since = quiet_since.get_or_insert_with(Instant::now);
+                since.elapsed() >= Duration::from_millis(800)
+            } else {
+                quiet_since = None;
+                false
+            }
         });
     }
 
@@ -393,15 +440,30 @@ impl Hub {
     }
 
     /// Text of the first hub file called `name`.
+    /// A name with a slash matches that relative path; otherwise the file name.
     pub fn text(&self, name: &str) -> Option<String> {
         files(&self.sync)
             .into_iter()
-            .find(|(path, _)| Path::new(path).file_name().is_some_and(|file| file == name))
+            .filter(|(path, _)| !path.split('/').any(|part| part == ".sinkd"))
+            .find(|(path, _)| hub_name_matches(path, name))
             .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn has(&self, name: &str) -> bool {
         self.text(name).is_some()
+    }
+
+    /// File names currently stored on the hub, ignoring metadata under `.sinkd`.
+    pub fn list_names(&self) -> Vec<String> {
+        files(&self.sync)
+            .into_keys()
+            .filter(|path| !path.split('/').any(|part| part == ".sinkd"))
+            .filter_map(|path| {
+                Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .collect()
     }
 }
 
@@ -461,6 +523,11 @@ impl Client {
     }
 
     fn spawn(&mut self) {
+        self.spawn_only();
+    }
+
+    /// Start the daemon without waiting for the first pass.
+    pub fn spawn_only(&mut self) {
         let child = self
             .command()
             .stdout(append(&self.log))
@@ -481,6 +548,14 @@ impl Client {
 
     pub fn resume(&self) {
         self.signal("-CONT");
+    }
+
+    pub fn pause_sync(&self) {
+        self.run(&["pause"]);
+    }
+
+    pub fn resume_sync(&self) {
+        self.run(&["resume"]);
     }
 
     fn signal(&self, signal: &str) {

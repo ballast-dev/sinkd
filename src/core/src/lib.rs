@@ -5,8 +5,6 @@ mod auth;
 mod control;
 mod draft;
 pub mod ignore;
-pub mod manifest;
-pub mod merge;
 mod paths;
 mod session;
 
@@ -27,10 +25,6 @@ pub use draft::{
     save_client_draft, AnchorDraft, ClientDraft,
 };
 pub use ignore::Rules;
-pub use manifest::{
-    conflict_name, dirty, dirty_with, preserve, scan, scan_with, FileMeta, Manifest,
-};
-pub use merge::{decide, Decision};
 pub use paths::{
     anchor_id, anchor_key, bare_host, config_dir, expand, hex_encode, host_port, hostname,
     hub_name, random_bytes, runtime_dir, sanitize, state_dir, user_name,
@@ -289,26 +283,6 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> 
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-pub fn read_basis(state: &std::path::Path, anchor_key: &str) -> Option<u64> {
-    let text = std::fs::read_to_string(state.join("basis").join(anchor_key)).ok()?;
-    text.trim().parse().ok()
-}
-
-pub fn write_basis(
-    state: &std::path::Path,
-    anchor_key: &str,
-    generation: u64,
-) -> Result<(), String> {
-    atomic_write(
-        &state.join("basis").join(anchor_key),
-        format!("{generation}\n").as_bytes(),
-    )
-}
-
-pub fn manifest_path(state: &std::path::Path, anchor_key: &str) -> PathBuf {
-    state.join("manifest").join(anchor_key)
 }
 
 #[cfg(test)]

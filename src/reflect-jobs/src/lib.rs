@@ -115,6 +115,34 @@ extern "C" fn on_progress(user: *mut c_void, bytes: u64, total: u64) {
     cb(bytes, total);
 }
 
+extern "C" fn on_allow(user: *mut c_void, path: *const c_char, is_dir: i32) -> i32 {
+    if path.is_null() || user.is_null() {
+        return 1;
+    }
+    let text = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    let rel = text.trim_start_matches('/');
+    if rel.is_empty() {
+        return 1;
+    }
+    if rel.contains(".sinkd-conflict-") || rel == ".sinkd" || rel.starts_with(".sinkd/") {
+        return 0;
+    }
+    let allow = unsafe { &*(user as *const PathAllow) };
+    let rel = rel.strip_suffix(".reflect-part").unwrap_or(rel);
+    if allow.paths.contains(rel) {
+        return 1;
+    }
+    if is_dir != 0 {
+        return i32::from(
+            allow
+                .paths
+                .iter()
+                .any(|path| path.starts_with(&format!("{rel}/"))),
+        );
+    }
+    0
+}
+
 extern "C" fn on_filter(user: *mut c_void, path: *const c_char, is_dir: i32) -> i32 {
     if path.is_null() {
         return 1;
@@ -143,9 +171,14 @@ pub struct Job {
     #[allow(dead_code)]
     kept: Vec<CString>,
     rules: Box<Rules>,
+    allow: Option<Box<PathAllow>>,
     // The progress callback's pointer stays valid because this Box is not moved after it is armed.
     progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
     ready: bool,
+}
+
+struct PathAllow {
+    paths: std::collections::BTreeSet<String>,
 }
 
 impl Job {
@@ -154,6 +187,7 @@ impl Job {
             raw: sys::reflect_job { words: [0; 8] },
             kept: Vec::new(),
             rules: Box::new(rules),
+            allow: None,
             progress: None,
             ready: false,
         }
@@ -174,6 +208,29 @@ impl Job {
             .cast::<c_void>();
         explain(
             &unsafe { sys::reflect_job_set_filter(&raw mut self.raw, Some(on_filter), user) },
+            &[OK, IDLE, RUNNING],
+        )
+    }
+
+    fn allow_paths(&mut self, paths: &[String]) -> Result<(), String> {
+        let mut set = std::collections::BTreeSet::new();
+        for path in paths {
+            set.insert(path.trim_matches('/').to_string());
+            let mut prefix = String::new();
+            for part in path.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                set.insert(prefix.clone());
+            }
+        }
+        self.allow = Some(Box::new(PathAllow { paths: set }));
+        let user = std::ptr::from_ref(self.allow.as_ref().unwrap().as_ref())
+            .cast_mut()
+            .cast::<c_void>();
+        explain(
+            &unsafe { sys::reflect_job_set_filter(&raw mut self.raw, Some(on_allow), user) },
             &[OK, IDLE, RUNNING],
         )
     }
@@ -228,7 +285,7 @@ impl Job {
     ) -> Result<Self, String> {
         ensure_init()?;
         let mut job = Self::blank(rules);
-        let opts = Self::opts(options, false);
+        let mut opts = Self::opts(options, false);
         let result = match side {
             Side::Send => {
                 let src = c_sources(std::slice::from_ref(&dir))?;
@@ -251,6 +308,15 @@ impl Job {
             Side::Receive => {
                 let dst =
                     CString::new(dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+                let partial = dir
+                    .parent()
+                    .unwrap_or(dir)
+                    .join("partial");
+                std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
+                let partial_c =
+                    CString::new(partial.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+                opts.run.keep_partial = 1;
+                opts.run.partial_dir = partial_c.as_ptr();
                 let result = unsafe {
                     sys::reflect_job_init_fd(
                         &raw mut job.raw,
@@ -264,6 +330,7 @@ impl Job {
                     )
                 };
                 job.kept.push(dst);
+                job.kept.push(partial_c);
                 result
             }
         };
@@ -409,6 +476,49 @@ pub fn sync_socket_keyed(
     key: Option<[u8; 16]>,
     from_server: bool,
 ) -> Result<Stats, String> {
+    sync_socket_paths(
+        socket, side, dir, options, rules, &[], progress, cancel, key, from_server,
+    )
+}
+
+/// Copy the live file into staging so a later receive can delta against it.
+/// Files larger than 64 MiB are left for a full transfer.
+pub fn seed_delta(live: &Path, dest: &Path, paths: &[String]) -> Result<(), String> {
+    const MAX: u64 = 64 * 1024 * 1024;
+    for path in paths {
+        let src = live.join(path);
+        let Ok(meta) = src.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX {
+            continue;
+        }
+        let dst = dest.join(path);
+        if dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Transfer only `paths` when the list is non-empty. Empty means the whole tree.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_socket_paths(
+    socket: &std::net::TcpStream,
+    side: Side,
+    dir: &Path,
+    options: Opts,
+    rules: Rules,
+    paths: &[String],
+    progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    cancel: Option<&Cancel>,
+    key: Option<[u8; 16]>,
+    from_server: bool,
+) -> Result<Stats, String> {
     let seal = match key {
         Some(key) => Some(Seal::open(socket, key, from_server)?),
         None => None,
@@ -425,6 +535,9 @@ pub fn sync_socket_keyed(
     };
     let result = (|| {
         let mut job = Job::open_fd(options, side, dir, in_fd, out_fd, rules)?;
+        if !paths.is_empty() {
+            job.allow_paths(paths)?;
+        }
         if let Some(progress) = progress {
             job.on_progress(progress)?;
         }

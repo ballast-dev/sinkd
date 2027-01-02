@@ -1,0 +1,25 @@
+[package]
+name = "sim"
+version = "0.8.0"
+description = "Seeded fault simulator for the sinkd engine"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sinkd-core = { path = "../../src/core" }
+sinkd-engine = { path = "../../src/engine" }
+tempfile = "3"
+
+[[test]]
+name = "seeds"
+path = "src/seeds.rs"
+
+[lints]
+workspace = true

@@ -31,14 +31,16 @@ pub async fn open_session(
             format!("listen_private_key: \"{key}\", listen_certificate: \"{cert}\","),
             // Only the hub may answer queries or publish heads. Paired devices
             // share this network, so a client certificate must not be enough
-            // to pose as the hub.
+            // to pose as the hub. Devices may receive those puts; the router
+            // checks egress separately, and a missing put rule drops every head.
             r#",
             access_control: {
                 enabled: true,
                 default_permission: "deny",
                 rules: [
                     { id: "hub", key_exprs: ["sinkd/**"], messages: ["put", "query", "reply", "declare_subscriber", "declare_queryable", "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"], permission: "allow" },
-                    { id: "device", key_exprs: ["sinkd/**"], messages: ["query", "reply", "declare_subscriber", "liveliness_query", "declare_liveliness_subscriber"], permission: "allow" }
+                    { id: "device", key_exprs: ["sinkd/**"], messages: ["query", "reply", "declare_subscriber", "liveliness_query", "declare_liveliness_subscriber"], permission: "allow" },
+                    { id: "heads", key_exprs: ["sinkd/**"], messages: ["put"], permission: "allow", flows: ["egress"] }
                 ],
                 subjects: [
                     { id: "hub", cert_common_names: ["sinkd-server"] },
@@ -46,7 +48,7 @@ pub async fn open_session(
                 ],
                 policies: [
                     { rules: ["hub"], subjects: ["hub"] },
-                    { rules: ["device"], subjects: ["device"] }
+                    { rules: ["device", "heads"], subjects: ["device"] }
                 ]
             }"#,
         ),

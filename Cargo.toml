@@ -5,10 +5,12 @@ members = [
     "src/reflect-jobs",
     "src/proto",
     "src/core",
+    "src/engine",
     "src/client",
     "src/server",
     "src/ui",
     "test/scenario",
+    "test/sim",
 ]
 
 [workspace.package]
