@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sinkd_core::Rules;
+use sinkd_core::{Root, Rules};
 
 use crate::apply::stage_dir;
 use crate::jobs::{self, Cancel, Opts, Stats, TransferSide};
@@ -10,13 +10,6 @@ use crate::jobs::{self, Cancel, Opts, Stats, TransferSide};
 /// Copy the live file into staging so a later receive can delta against it.
 pub fn seed_delta(live: &Path, dest: &Path, paths: &[String]) -> Result<(), String> {
     jobs::seed_delta(live, dest, paths)
-}
-
-/// Create hub `.sinkd/stage` and return that directory.
-pub fn prepare_hub_stage(live: &Path) -> Result<PathBuf, String> {
-    let stage = stage_dir(live);
-    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-    Ok(stage)
 }
 
 /// Pull, Push, or Get bytes on a socket the caller opened or accepted.
@@ -46,23 +39,59 @@ pub fn transfer(
     )
 }
 
-/// Hub data job after accept, token read, and permit lookup.
+/// Create hub `.sinkd/stage` and return that directory. A link on the way is refused.
+fn prepare_hub_stage(sync_root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let failed = |err: &dyn std::fmt::Display| format!("{}: {err}", dir.display());
+    let rel = dir.strip_prefix(sync_root).map_err(|e| failed(&e))?;
+    Root::open(sync_root)
+        .and_then(|top| top.dir(rel))
+        .and_then(|folder| folder.create_dir_all(".sinkd/stage"))
+        .map_err(|e| failed(&e))?;
+    Ok(stage_dir(dir))
+}
+
+/// A path for reading `src` that a later change under the sync root cannot
+/// redirect. The handle keeps it valid; systems without one get `src` itself.
+fn pin_source(sync_root: &Path, src: &Path) -> Result<(PathBuf, Option<Root>), String> {
+    let failed = |err: std::io::Error| format!("{}: {err}", src.display());
+    let rel = src.strip_prefix(sync_root).map_err(|e| e.to_string())?;
+    let top = Root::open(sync_root).map_err(failed)?;
+    let meta = top.metadata(rel).map_err(failed)?;
+    let (holder, name) = if meta.is_dir() {
+        (top.dir(rel).map_err(failed)?, None)
+    } else if meta.is_file() {
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        (top.dir(parent).map_err(failed)?, rel.file_name())
+    } else {
+        return Err(format!("{}: not a file", src.display()));
+    };
+    let Some(mut path) = holder.pinned_path() else {
+        return Ok((src.to_path_buf(), None));
+    };
+    // "." makes libreflect enter the folder instead of sending the handle's link.
+    path.push(name.unwrap_or(".".as_ref()));
+    Ok((path, Some(holder)))
+}
+
+/// Hub data job after accept, token read, and permit lookup. `dir` is below
+/// `sync_root`, and nothing between them is reached through a link.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn hub_transfer(
     socket: &std::net::TcpStream,
+    sync_root: &Path,
     dir: &Path,
     staging: bool,
     client_sends: bool,
     delete: bool,
     update_only: bool,
     paths: &[String],
-    rules: Rules,
+    ignore: &[String],
     key: Option<[u8; 16]>,
 ) -> Result<Stats, String> {
-    let transfer_dir = if staging {
-        prepare_hub_stage(dir)?
+    let (transfer_dir, _pinned) = if staging {
+        (prepare_hub_stage(sync_root, dir)?, None)
     } else {
-        dir.to_path_buf()
+        pin_source(sync_root, dir)?
     };
     if staging && client_sends {
         seed_delta(dir, &transfer_dir, paths)?;
@@ -72,6 +101,7 @@ pub fn hub_transfer(
     } else {
         TransferSide::Send
     };
+    let rules = Rules::load(&transfer_dir, ignore);
     jobs::sync_socket_paths(
         socket,
         side,
@@ -166,7 +196,77 @@ pub(crate) fn place_download(staging: &Path, out: &Path, dir: bool) -> Result<()
 mod tests {
     use std::fs;
 
-    use super::place_download;
+    use sinkd_core::Rules;
+
+    use super::{hub_transfer, place_download};
+
+    /// A connected pair whose far end is already closed.
+    fn closed_peer() -> std::net::TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        drop(listener.accept().unwrap());
+        near
+    }
+
+    #[test]
+    fn hub_staging_is_not_made_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sync, outside) = (tmp.path().join("sync"), tmp.path().join("outside"));
+        fs::create_dir_all(sync.join("tony/notes")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sync.join("tony/notes/.sinkd")).unwrap();
+        let got = hub_transfer(
+            &closed_peer(),
+            &sync,
+            &sync.join("tony/notes"),
+            true,
+            true,
+            false,
+            false,
+            &["a".into()],
+            &[],
+            None,
+        );
+        assert!(got.is_err());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn hub_does_not_send_from_behind_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (sync, outside) = (tmp.path().join("sync"), tmp.path().join("outside"));
+        let got_dir = tmp.path().join("got");
+        fs::create_dir_all(sync.join("tony/notes")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&got_dir).unwrap();
+        fs::write(outside.join("private"), "private").unwrap();
+        std::os::unix::fs::symlink(&outside, sync.join("tony/notes/door")).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        let into = got_dir.clone();
+        let receiver = std::thread::spawn(move || {
+            let side = crate::TransferSide::Receive;
+            super::transfer(&far, side, &into, &[], Rules::default(), None, None, None, false)
+        });
+        let got = hub_transfer(
+            &near,
+            &sync,
+            &sync.join("tony/notes/door/private"),
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &[],
+            None,
+        );
+        drop(near);
+        let _ = receiver.join().unwrap();
+        assert!(got.is_err(), "{got:?}");
+        assert!(!got_dir.join("private").exists(), "sent from outside the sync root");
+    }
 
     #[test]
     fn a_file_is_renamed_and_a_directory_is_the_staging_dir() {

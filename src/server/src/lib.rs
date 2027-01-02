@@ -1267,37 +1267,21 @@ async fn handle_data(
         staging,
     } = kind;
     log::debug!("{anchor_key}: transfer for {client_id}, client_sends={client_sends}");
-    let mut pinned = None;
-    let transfer_dir = if staging {
-        Root::open(&sync_root)
-            .and_then(|top| top.dir(&anchor_key))
-            .and_then(|folder| folder.create_dir_all(".sinkd/stage"))
-            .map_err(|e| format!("{anchor_key}: {e}"))?;
-        dir.join(".sinkd").join("stage")
-    } else {
-        let (path, handle) = pin_source(&sync_root, &dir)?;
-        pinned = handle;
-        path
-    };
-    if staging && client_sends {
-        sinkd_engine::seed_delta(&dir, &transfer_dir, &paths)?;
-    }
-    let rules = Rules::load(&transfer_dir, &ignore);
     let std_sock = sock.into_std().map_err(|e| e.to_string())?;
     std_sock.set_nonblocking(false).map_err(|e| e.to_string())?;
     let _ = std_sock.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = std_sock.set_write_timeout(Some(Duration::from_secs(120)));
     let stats = tokio::task::spawn_blocking(move || {
-        let _pinned = pinned;
         sinkd_engine::hub_transfer(
             &std_sock,
+            &sync_root,
             &dir,
             staging,
             client_sends,
             delete,
             update_only,
             &paths,
-            rules,
+            &ignore,
             key,
         )
     })
@@ -1311,29 +1295,6 @@ async fn handle_data(
     );
     let _ = (session, server_id);
     Ok(())
-}
-
-/// A path for reading `src` that a later change under the sync root cannot
-/// redirect. The handle keeps it valid; systems without one get `src` itself.
-fn pin_source(sync_root: &Path, src: &Path) -> Result<(PathBuf, Option<Root>), String> {
-    let failed = |err: std::io::Error| format!("{}: {err}", src.display());
-    let rel = src.strip_prefix(sync_root).map_err(|e| e.to_string())?;
-    let top = Root::open(sync_root).map_err(failed)?;
-    let meta = top.metadata(rel).map_err(failed)?;
-    let (holder, name) = if meta.is_dir() {
-        (top.dir(rel).map_err(failed)?, None)
-    } else if meta.is_file() {
-        let parent = rel.parent().unwrap_or(Path::new(""));
-        (top.dir(parent).map_err(failed)?, rel.file_name())
-    } else {
-        return Err(format!("{}: not a file", src.display()));
-    };
-    let Some(mut path) = holder.pinned_path() else {
-        return Ok((src.to_path_buf(), None));
-    };
-    // "." makes libreflect enter the folder instead of sending the handle's link.
-    path.push(name.unwrap_or(".".as_ref()));
-    Ok((path, Some(holder)))
 }
 
 async fn publish_commit(

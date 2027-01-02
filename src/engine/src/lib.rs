@@ -24,7 +24,7 @@ pub use index::{index_path, scan, Index, ScanReport, StatKey};
 pub use journal::{EditJournal, EditStamp};
 pub use path::{safe_rel, write_through_symlink};
 pub use plan::{case_shadow, plan, Action, PlanItem, Side};
-pub use transfer::{get, hub_transfer, prepare_hub_stage, seed_delta, transfer};
+pub use transfer::{get, hub_transfer, seed_delta, transfer};
 
 /// Production probe. The simulator replaces this to inject faults.
 pub trait Probe {

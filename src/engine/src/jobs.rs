@@ -347,7 +347,7 @@ impl Job {
         explain(&result, &[IDLE])?;
         job.ready = true;
         job.arm_callbacks()?;
-        if matches!(side, Side::Receive) {
+        if matches!(side, TransferSide::Receive) {
             job.guard_dest()?;
         }
         Ok(job)
@@ -657,7 +657,7 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("partial")).unwrap();
         let job = super::Job::open_fd(
             super::Opts::default(),
-            super::Side::Receive,
+            super::TransferSide::Receive,
             &tmp.path().join("stage"),
             0,
             1,
@@ -1063,7 +1063,7 @@ mod tests {
                 let (sock, _) = receiver.accept().unwrap();
                 sync_socket_paths(
                     &sock,
-                    Side::Receive,
+                    TransferSide::Receive,
                     &recv_dst,
                     Opts::default(),
                     Rules::default(),
@@ -1089,7 +1089,7 @@ mod tests {
             let sock = TcpStream::connect(middle_addr).unwrap();
             let _ = sync_socket(
                 &sock,
-                Side::Send,
+                TransferSide::Send,
                 &src,
                 Opts::default(),
                 Rules::default(),
@@ -1123,10 +1123,10 @@ mod tests {
         let dst = dst.to_path_buf();
         let recv = thread::spawn(move || {
             let (sock, _) = listener.accept().unwrap();
-            sync_socket(&sock, Side::Receive, &dst, Opts::default(), Rules::default(), None)
+            sync_socket(&sock, TransferSide::Receive, &dst, Opts::default(), Rules::default(), None)
         });
         let sock = TcpStream::connect(addr).unwrap();
-        let _ = sync_socket(&sock, Side::Send, src, Opts::default(), Rules::default(), None);
+        let _ = sync_socket(&sock, TransferSide::Send, src, Opts::default(), Rules::default(), None);
         drop(sock);
         recv.join().unwrap()
     }
@@ -1160,7 +1160,7 @@ mod tests {
         let dst = dst.to_path_buf();
         let recv = thread::spawn(move || {
             let (sock, _) = receiver.accept().unwrap();
-            sync_socket(&sock, Side::Receive, &dst, Opts::default(), Rules::default(), None)
+            sync_socket(&sock, TransferSide::Receive, &dst, Opts::default(), Rules::default(), None)
         });
         let proxy = thread::spawn(move || {
             let (mut near, _) = middle.accept().unwrap();
@@ -1182,7 +1182,7 @@ mod tests {
             back.join().unwrap();
         });
         let sock = TcpStream::connect(middle_addr).unwrap();
-        let sent = sync_socket(&sock, Side::Send, src, Opts::default(), Rules::default(), None);
+        let sent = sync_socket(&sock, TransferSide::Send, src, Opts::default(), Rules::default(), None);
         drop(sock);
         proxy.join().unwrap();
         (sent, recv.join().unwrap())
