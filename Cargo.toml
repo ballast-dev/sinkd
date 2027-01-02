@@ -26,7 +26,8 @@ log = { version = "0.4", features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.9"
 clap = { version = "4", features = ["derive"] }
-zenoh = { version = "1.7.2", features = ["transport_tls"] }
+# Unreleased: the first zenoh with the TLS read/write race fixed (zenoh#2910).
+zenoh = { git = "https://github.com/eclipse-zenoh/zenoh", rev = "ad7fd91dfb795b149d9a58c90f3be6a361c001e9", features = ["transport_tls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "io-util", "signal", "fs"] }
 postcard = { version = "1", features = ["alloc"] }
 env_logger = "0.11"
