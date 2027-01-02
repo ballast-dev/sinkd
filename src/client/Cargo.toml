@@ -32,7 +32,6 @@ sinkd-engine = { path = "../engine" }
 sinkd-proto = { path = "../proto" }
 serde.workspace = true
 serde_json.workspace = true
-sinkd-reflect = { path = "../reflect-jobs" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = "0.26"
 tokio.workspace = true

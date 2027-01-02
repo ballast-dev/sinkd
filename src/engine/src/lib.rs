@@ -1,25 +1,30 @@
-//! Per-file, hash-verified, staged sync. No sockets live here.
+//! Per-file, hash-verified, staged sync. File bytes move here.
 
 mod apply;
+mod bind;
 mod client;
 mod clock;
 mod entry;
 mod hub;
 mod index;
+mod jobs;
 mod journal;
 mod path;
 mod plan;
+mod transfer;
 
 pub use apply::{cleanup_staging, recheck_displaced, stage_dir, ApplyError, Displaced, Staging};
 pub use client::{ClientPass, PassReport};
 pub use clock::{BootClock, Clock, FrozenClock};
 pub use entry::{entry_from_path as entry_from_path_for_sim, hash_bytes, hash_file, Entry, Kind};
 pub use hub::HubStore;
+pub use jobs::{Cancel, Opts, Stats, TransferSide};
 pub use journal::CommitJournal;
 pub use index::{index_path, scan, Index, ScanReport, StatKey};
 pub use journal::{EditJournal, EditStamp};
 pub use path::{safe_rel, write_through_symlink};
 pub use plan::{case_shadow, plan, Action, PlanItem, Side};
+pub use transfer::{get, hub_transfer, prepare_hub_stage, seed_delta, transfer};
 
 /// Production probe. The simulator replaces this to inject faults.
 pub trait Probe {

@@ -41,8 +41,7 @@ version:
     @bump update src/server/Cargo.toml
     @bump update src/core/Cargo.toml
     @bump update src/proto/Cargo.toml
-    @bump update src/reflect-jobs/Cargo.toml
-    @bump update src/reflect-bind/Cargo.toml
+    @bump update src/engine/Cargo.toml
     @bump update src/ui/Cargo.toml
 
 bump PART:

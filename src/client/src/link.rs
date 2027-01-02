@@ -1,4 +1,4 @@
-//! Zenoh RPCs and reflect transfers for one sync pass.
+//! Zenoh RPCs and engine transfers for one sync pass.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use sinkd_core::{ClientSettings, Watch};
 use sinkd_engine::{
-    CommitReply as EngineCommit, Entry, Kind, Link, PushChange, PushNeed, TreeFile as EngineTreeFile,
-    TreeReply,
+    CommitReply as EngineCommit, Entry, Kind, Link, PushChange, PushNeed, TransferSide,
+    TreeFile as EngineTreeFile, TreeReply,
 };
 use sinkd_proto::{decode, encode, Body, Change, Reply, Request, WireEntry, VERSION};
-use sinkd_reflect::{Opts, Side};
 
 use crate::daemon::key_of;
 use crate::status;
@@ -111,17 +110,18 @@ impl ZenohLink {
                 key,
                 ..
             } => {
-                sinkd_reflect::seed_delta(&self.watch.path, dest, paths)?;
+                sinkd_engine::seed_delta(&self.watch.path, dest, paths)?;
                 transfer_paths(
                     &self.settings,
                     data_port,
                     token,
                     key,
                     dest,
-                    Side::Receive,
+                    TransferSide::Receive,
                     paths,
                     &self.live,
                     &key_of(&self.watch),
+                    None,
                 )
                 .await
             }
@@ -160,10 +160,11 @@ impl ZenohLink {
                         token,
                         key,
                         src,
-                        Side::Send,
+                        TransferSide::Send,
                         &need,
                         &self.live,
                         &key_of(&self.watch),
+                        None,
                     )
                     .await?;
                 }
@@ -233,10 +234,11 @@ async fn transfer_paths(
     token: [u8; 16],
     key: Option<[u8; 16]>,
     dir: &Path,
-    side: Side,
+    side: TransferSide,
     paths: &[String],
     live: &Arc<status::Live>,
     anchor: &str,
+    cancel: Option<sinkd_engine::Cancel>,
 ) -> Result<(), String> {
     let host = settings.server.clone();
     let dir = dir.to_path_buf();
@@ -255,15 +257,14 @@ async fn transfer_paths(
         let _ = sock.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = sock.set_write_timeout(Some(Duration::from_secs(120)));
         std::io::Write::write_all(&mut &sock, &token).map_err(|e| e.to_string())?;
-        sinkd_reflect::sync_socket_paths(
+        sinkd_engine::transfer(
             &sock,
             side,
             &dir,
-            Opts::default(),
-            sinkd_core::Rules::default(),
             &paths,
+            sinkd_core::Rules::default(),
             Some(progress),
-            None,
+            cancel.as_ref(),
             key,
             false,
         )

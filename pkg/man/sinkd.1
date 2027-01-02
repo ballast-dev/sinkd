@@ -27,12 +27,6 @@ sinkd \- watch folders and sync them to a sinkd hub
 .B sinkd resume
 .br
 .B sinkd status
-.br
-.B sinkd ssh
-.I user@host:/path/
-.B \-\-anchor
-.I path
-[\fB\-\-delete\fR]
 .SH DESCRIPTION
 .B sinkd
 watches folders on this machine and keeps them in step with a
@@ -137,13 +131,6 @@ to resume sync.
 .TP
 .B status
 Print one JSON line from the running client.
-.TP
-.BI ssh " user@host:/path/"
-One libreflect copy over SSH. Does not pair, watch, or use the hub.
-.B \-\-anchor
-is the local folder.
-.B \-\-delete
-removes files at the destination that are gone locally.
 .SH FILES
 .TP
 .I ~/.config/sinkd/client.toml

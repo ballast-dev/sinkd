@@ -1,8 +1,8 @@
 #!/bin/bash
-# The cases that need containers: a packet capture and a real sshd.
+# The cases that need containers: a packet capture.
 # Everything else is in scenario/src/cases (`just test bins`).
 #   bash run.sh           # every case
-#   bash run.sh ssh       # named cases
+#   bash run.sh encrypt   # named cases
 set -euo pipefail
 cd "$(dirname "$0")"
 # shellcheck source=lib.sh
@@ -22,7 +22,7 @@ trap cleanup EXIT
 
 cases=("$@")
 if [[ ${#cases[@]} -eq 0 ]]; then
-    cases=(encrypt ssh)
+    cases=(encrypt)
 fi
 
 compose up -d --build server alice bob

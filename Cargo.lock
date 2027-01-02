@@ -6033,7 +6033,6 @@ dependencies = [
  "sinkd-core",
  "sinkd-engine",
  "sinkd-proto",
- "sinkd-reflect",
  "tokio",
  "tokio-rustls",
  "toml",
@@ -6060,8 +6059,10 @@ dependencies = [
 name = "sinkd-engine"
 version = "0.8.0"
 dependencies = [
+ "bindgen",
  "libc",
  "log",
+ "pkg-config",
  "postcard",
  "serde",
  "sha2 0.10.9",
@@ -6075,24 +6076,6 @@ version = "0.8.0"
 dependencies = [
  "postcard",
  "serde",
-]
-
-[[package]]
-name = "sinkd-reflect"
-version = "0.8.0"
-dependencies = [
- "libc",
- "sinkd-core",
- "sinkd-reflect-sys",
- "tempfile",
-]
-
-[[package]]
-name = "sinkd-reflect-sys"
-version = "0.8.0"
-dependencies = [
- "bindgen",
- "pkg-config",
 ]
 
 [[package]]
@@ -6116,7 +6099,6 @@ dependencies = [
  "sinkd-core",
  "sinkd-engine",
  "sinkd-proto",
- "sinkd-reflect",
  "socket2 0.5.10",
  "tokio",
  "tokio-rustls",

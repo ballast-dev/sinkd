@@ -8,7 +8,6 @@ use sinkd_client::{
     ClientOverrides,
 };
 use sinkd_core::{expand, runtime_dir, state_dir, user_name};
-use sinkd_reflect::{sync_ssh, Opts};
 
 #[derive(Parser)]
 #[command(
@@ -65,14 +64,6 @@ enum Cmd {
     Resume,
     /// Print one JSON status line from the running client.
     Status,
-    /// One-shot copy over SSH using libreflect. `remote` is user@host:/path/.
-    Ssh {
-        remote: String,
-        #[arg(long)]
-        anchor: PathBuf,
-        #[arg(long)]
-        delete: bool,
-    },
 }
 
 fn unpaired(err: &str) -> bool {
@@ -151,23 +142,6 @@ fn main() -> ExitCode {
         Some(Cmd::Pause) => pause_running(&runtime),
         Some(Cmd::Resume) => resume_running(&runtime),
         Some(Cmd::Status) => status_running(&runtime).map(|text| println!("{text}")),
-        Some(Cmd::Ssh {
-            remote,
-            anchor,
-            delete,
-        }) => {
-            let rules = sinkd_core::Rules::load(&anchor, &[]);
-            sync_ssh(
-                &anchor,
-                &remote,
-                Opts {
-                    delete,
-                    update_only: false,
-                },
-                rules,
-            )
-            .map(|_| ())
-        }
         None => {
             let anchors: Vec<_> = cli
                 .anchor
