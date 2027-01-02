@@ -586,7 +586,7 @@ async fn open_transfer(
         let mut locked = hub.lock().await;
         auth(&mut locked, request).map_err(|message| Reply::Failed { message })?
     };
-    let key = anchor_key(&user, name);
+    let key = anchor_key(&user, name).map_err(|message| Reply::Failed { message })?;
     ensure_anchor(hub, &key, name, &user, false)
         .await
         .map_err(|message| Reply::Failed { message })?;
@@ -813,7 +813,10 @@ async fn tree(hub: &SharedHub, request: &Request, name: &str, known_head: u64) -
             Err(message) => return Reply::Failed { message },
         }
     };
-    let key = anchor_key(&user, name);
+    let key = match anchor_key(&user, name) {
+        Ok(key) => key,
+        Err(message) => return Reply::Failed { message },
+    };
     if let Err(message) = ensure_anchor(hub, &key, name, &user, false).await {
         return Reply::Failed { message };
     }
@@ -1241,12 +1244,15 @@ async fn set_watch(
         Ok(user) => user,
         Err(message) => return Reply::Failed { message },
     };
-    let keys = anchors
+    let keys: Vec<String> = match anchors
         .iter()
         .map(|anchor| anchor_key(&user, &anchor.name))
-        .collect();
-    for anchor in anchors {
-        let key = anchor_key(&user, &anchor.name);
+        .collect()
+    {
+        Ok(keys) => keys,
+        Err(message) => return Reply::Failed { message },
+    };
+    for (anchor, key) in anchors.iter().zip(&keys) {
         let path = if anchor.path.is_empty() {
             anchor.name.clone()
         } else {
@@ -1254,7 +1260,7 @@ async fn set_watch(
         };
         locked
             .anchors
-            .entry(key)
+            .entry(key.clone())
             .and_modify(|existing| {
                 existing.path.clone_from(&path);
             })
@@ -1291,7 +1297,10 @@ async fn drop_watch(hub: &SharedHub, request: &Request, name: &str, delete: bool
         Ok(user) => user,
         Err(message) => return Reply::Failed { message },
     };
-    let key = anchor_key(&user, name);
+    let key = match anchor_key(&user, name) {
+        Ok(key) => key,
+        Err(message) => return Reply::Failed { message },
+    };
     if let Some(device) = locked.watches.get_mut(&request.client_id) {
         device.keys.retain(|watched| watched != &key);
     }
@@ -1386,6 +1395,13 @@ fn load_anchors(sync_root: &Path) -> Result<HashMap<String, Anchor>, String> {
     Ok(store
         .anchors
         .into_iter()
+        .filter(|(key, _)| {
+            let valid = sinkd_core::valid_anchor_key(key);
+            if !valid {
+                log::warn!("skipping stored folder with a bad name: {key:?}");
+            }
+            valid
+        })
         .map(|(key, stored)| {
             (
                 key,
@@ -1606,5 +1622,171 @@ mod notify_test {
         let n = recv.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"STATUS=pair code 424242\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod name_test {
+    use std::collections::{HashMap, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use sinkd_proto::{encode, Body, Change, Reply, Request, WatchAnchor, WireEntry, VERSION};
+    use tokio::sync::{watch, Mutex};
+
+    use super::{answer, Anchor, Hub, SharedHub};
+
+    fn hub(root: &Path) -> SharedHub {
+        let (pair_tx, _) = watch::channel(0_u64);
+        let mut anchors = HashMap::new();
+        anchors.insert(
+            "bob/notes".to_string(),
+            Anchor {
+                generation: 1,
+                path: "~/notes".into(),
+                user: "bob".into(),
+                share: false,
+                id: "id".into(),
+                lock: Arc::new(Mutex::new(())),
+            },
+        );
+        Arc::new(Mutex::new(Hub {
+            anchors,
+            permits: HashMap::new(),
+            committed: HashMap::new(),
+            peers: HashMap::from([("dev".to_string(), [1_u8; 32])]),
+            users: HashMap::from([("dev".to_string(), "tony".to_string())]),
+            sync_root: root.join("sync"),
+            state_dir: root.join("state"),
+            watches: HashMap::new(),
+            pending: None,
+            pair_gen: pair_tx,
+            events: VecDeque::default(),
+            seen: HashMap::new(),
+        }))
+    }
+
+    fn outside_tony(sync: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![sync.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let rel = path.strip_prefix(sync).unwrap().to_path_buf();
+                if rel.starts_with("tony") || rel.starts_with(".sinkd/anchors.toml") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                }
+                out.push(rel);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    async fn ask(hub: &SharedHub, body: Body) -> Reply {
+        let request = Request {
+            version: VERSION,
+            client_id: "dev".into(),
+            secret: [1; 32],
+            body,
+        };
+        let bytes = zenoh::bytes::ZBytes::from(encode(&request).unwrap());
+        answer(hub, 1, Some(&bytes)).await
+    }
+
+    #[tokio::test]
+    async fn folder_names_stay_inside_the_user_folder() {
+        let root = std::env::temp_dir().join(format!("sinkd-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sync/bob/notes")).unwrap();
+        std::fs::create_dir_all(root.join("sync/tony")).unwrap();
+        std::fs::create_dir_all(root.join("sync/.sinkd")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        std::fs::write(root.join("sync/bob/notes/keep.txt"), b"keep").unwrap();
+        let hub = hub(&root);
+        let before = outside_tony(&root.join("sync"));
+        let names = [
+            "../bob/notes",
+            "x/../../bob/notes",
+            "../new",
+            "..",
+            ".",
+            "",
+            "a/./b",
+            "a//b",
+            "a\\b",
+            "a\0b",
+            ".sinkd",
+            "a/.sinkd/b",
+        ];
+        for name in names {
+            let tree = Body::Tree {
+                name: name.into(),
+                known_head: 0,
+            };
+            let push = Body::Push {
+                name: name.into(),
+                changes: vec![Change {
+                    path: "new.txt".into(),
+                    base: None,
+                    new: Some(WireEntry {
+                        kind: 0,
+                        hash: [0; 32],
+                        size: 0,
+                        exec: false,
+                        target: String::new(),
+                    }),
+                    age_ms: 0,
+                }],
+                encryption: false,
+            };
+            let pull = Body::Pull {
+                name: name.into(),
+                paths: vec!["keep.txt".into()],
+                encryption: false,
+            };
+            let watched = Body::Watch {
+                host: "h".into(),
+                anchors: vec![WatchAnchor {
+                    name: name.into(),
+                    path: String::new(),
+                }],
+            };
+            let dropped = Body::Drop {
+                name: name.into(),
+                delete: true,
+            };
+            for body in [tree, push, pull, watched, dropped] {
+                let label = format!("{body:?}");
+                let reply = ask(&hub, body).await;
+                assert!(matches!(reply, Reply::Failed { .. }), "{label}: {reply:?}");
+            }
+        }
+        assert_eq!(outside_tony(&root.join("sync")), before);
+        assert_eq!(
+            std::fs::read(root.join("sync/bob/notes/keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(hub.lock().await.anchors.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stored_folder_keys_with_bad_names_are_skipped() {
+        let root = std::env::temp_dir().join(format!("sinkd-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".sinkd")).unwrap();
+        let row = |key: &str| {
+            format!("[anchors.\"{key}\"]\ngeneration = 1\npath = \"p\"\nuser = \"tony\"\nshare = false\n")
+        };
+        let text = format!("format = 2\n{}{}", row("tony/ok"), row("tony/../bob/notes"));
+        std::fs::write(root.join(".sinkd/anchors.toml"), text).unwrap();
+        let loaded = super::load_anchors(&root).unwrap();
+        let keys: Vec<_> = loaded.keys().collect();
+        assert_eq!(keys, ["tony/ok"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

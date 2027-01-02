@@ -250,6 +250,9 @@ impl HubStore {
     }
 
     fn finish_commit(&self, journal: &CommitJournal) -> Result<(), String> {
+        if !sinkd_core::valid_anchor_key(&journal.anchor_key) {
+            return Err("bad anchor".into());
+        }
         let root = self.folder(&journal.anchor_key);
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let next = publish_dir(&self.sync_root, &journal.anchor_key);
@@ -424,6 +427,23 @@ mod tests {
             CommitReply::Rejected { paths } => assert_eq!(paths, ["a.txt"]),
             CommitReply::Committed { .. } => panic!("stale base committed"),
         }
+    }
+
+    #[test]
+    fn publish_stays_inside_the_sync_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HubStore::new(tmp.path().join("sync"), tmp.path().join("state"));
+        fs::create_dir_all(tmp.path().join("sync/tony")).unwrap();
+        fs::create_dir_all(tmp.path().join("sync/bob")).unwrap();
+        fs::write(tmp.path().join("sync/bob/keep.txt"), b"keep").unwrap();
+        let journal = CommitJournal {
+            anchor_key: "tony/../../../bob".into(),
+            head: 1,
+            writer: "c".into(),
+            ops: Vec::new(),
+        };
+        assert!(store.finish_commit(&journal).is_err());
+        assert_eq!(fs::read(tmp.path().join("sync/bob/keep.txt")).unwrap(), b"keep");
     }
 
     #[test]

@@ -107,9 +107,65 @@ pub fn hub_name(typed: &str) -> String {
     typed.to_string()
 }
 
+/// `.`, `..` and doubled slashes resolved, so a client names a folder the hub accepts.
+/// A `..` that climbs above `~` or a relative start is resolved from the real directory.
 #[must_use]
-pub fn anchor_key(user: &str, typed: &str) -> String {
-    format!("{}/{}", sanitize(user), hub_name(typed))
+pub fn clean_typed(typed: &str) -> String {
+    let typed = typed.trim();
+    let (prefix, rest) = if typed == "~" {
+        ("~/", "")
+    } else if let Some(rest) = typed.strip_prefix("~/") {
+        ("~/", rest)
+    } else if let Some(rest) = typed.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        ("", typed)
+    };
+    let mut parts = Vec::new();
+    let mut climbs = false;
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => climbs |= parts.pop().is_none(),
+            other => parts.push(other),
+        }
+    }
+    let rootless = prefix != "/" && (climbs || (prefix.is_empty() && parts.is_empty()));
+    if rootless {
+        let path = expand(typed);
+        let absolute = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().map_or_else(|_| PathBuf::from("/"), |cwd| cwd.join(path))
+        };
+        if absolute.is_absolute() {
+            return clean_typed(&absolute.to_string_lossy());
+        }
+    }
+    let rest = parts.join("/");
+    if prefix == "~/" && rest.is_empty() {
+        return "~".into();
+    }
+    format!("{prefix}{rest}")
+}
+
+/// True for a `user/folder` key that stays inside that user's part of the hub.
+#[must_use]
+pub fn valid_anchor_key(key: &str) -> bool {
+    key.contains('/')
+        && !key.contains(['\\', '\0'])
+        && key
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".." | ".sinkd"))
+}
+
+pub fn anchor_key(user: &str, typed: &str) -> Result<String, String> {
+    let name = hub_name(typed);
+    let key = format!("{}/{name}", sanitize(user));
+    if user.is_empty() || user.contains(['/', '\\', '\0']) || !valid_anchor_key(&key) {
+        return Err(format!("bad folder name {typed:?}"));
+    }
+    Ok(key)
 }
 
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], String> {

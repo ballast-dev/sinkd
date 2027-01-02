@@ -26,8 +26,9 @@ pub use draft::{
 };
 pub use ignore::Rules;
 pub use paths::{
-    anchor_id, anchor_key, bare_host, config_dir, expand, hex_encode, host_port, hostname,
-    hub_name, random_bytes, runtime_dir, sanitize, state_dir, user_name,
+    anchor_id, anchor_key, bare_host, clean_typed, config_dir, expand, hex_encode, host_port,
+    hostname, hub_name, random_bytes, runtime_dir, sanitize, state_dir, user_name,
+    valid_anchor_key,
 };
 pub use session::{open_session, Role};
 

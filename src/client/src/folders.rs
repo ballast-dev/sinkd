@@ -53,6 +53,8 @@ pub fn add_folder(
         return Err(format!("{typed} is already synced on this device"));
     }
     refuse_overlap(&draft.anchors, &typed)?;
+    // The user is checked at pairing; this only asks whether the folder has a hub name.
+    sinkd_core::anchor_key("user", &sinkd_core::clean_typed(&typed))?;
     let expanded = expand(&typed);
     std::fs::create_dir_all(&expanded).map_err(|e| format!("{}: {e}", expanded.display()))?;
     if expanded

@@ -10,7 +10,7 @@ use notify::{EventKind, RecursiveMode};
 use notify_debouncer_full::new_debouncer;
 use sinkd_core::ClientSettings;
 use sinkd_core::{
-    anchor_key, expand, hostname, load_client_bundle, load_client, open_session, serve, socket_path,
+    anchor_key, clean_typed, expand, hostname, load_client_bundle, load_client, open_session, serve, socket_path,
     user_name, ClientOverrides, Role, Watch,
 };
 use sinkd_engine::{BootClock, ClientPass};
@@ -189,9 +189,9 @@ pub async fn run(settings: ClientSettings) -> Result<(), String> {
                                     }
                                     let watches =
                                         watches_lock.lock().map_or_default(|g| g.clone());
-                                    if let Some(watch) = watches.iter().find(|w| {
-                                        anchor_key(&paired_user(), &w.typed) == event.anchor_key
-                                    }) {
+                                    if let Some(watch) =
+                                        watches.iter().find(|w| key_of(w) == event.anchor_key)
+                                    {
                                         log::debug!("event {} head {}", event.anchor_key, event.head);
                                         mark_one(&dirties, &key_of(watch));
                                     }
@@ -452,7 +452,7 @@ pub(crate) fn note_offline(settings: &ClientSettings, watch: &Watch) -> Result<(
         root: watch.path.clone(),
         state: settings.state_dir.clone(),
         anchor_key: key_of(watch),
-        name: watch.typed.clone(),
+        name: clean_typed(&watch.typed),
         rules: sinkd_core::Rules::load(&watch.path, &watch.ignore),
         conflicts: expand("~/sinkd/_conflicts_"),
         host: hostname(),
@@ -497,8 +497,9 @@ pub(crate) fn paired_user() -> String {
 
 pub(crate) static PAIRED_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// `prepare` refuses a watch whose name has no key, so a running watch always has one.
 pub(crate) fn key_of(watch: &Watch) -> String {
-    anchor_key(&paired_user(), &watch.typed)
+    anchor_key(&paired_user(), &clean_typed(&watch.typed)).unwrap_or_default()
 }
 
 pub(crate) async fn sync_anchor(
@@ -551,7 +552,7 @@ pub(crate) async fn run_pass(
         root: watch.path.clone(),
         state: settings.state_dir.clone(),
         anchor_key: key.clone(),
-        name: watch.typed.clone(),
+        name: clean_typed(&watch.typed),
         rules: sinkd_core::Rules::load(&watch.path, &watch.ignore),
         conflicts: expand("~/sinkd/_conflicts_"),
         host: hostname(),
@@ -599,6 +600,8 @@ impl sinkd_engine::Probe for PauseProbe {
 pub(crate) fn prepare(watches: &[Watch], config: &Path) -> Result<Vec<Watch>, String> {
     let mut out = Vec::new();
     for watch in watches {
+        anchor_key(&paired_user(), &clean_typed(&watch.typed))
+            .map_err(|e| anchor_setup_err(&watch.path, e, config))?;
         std::fs::create_dir_all(&watch.path).map_err(|e| anchor_io_err(&watch.path, e, config))?;
         let path = watch
             .path
@@ -644,7 +647,7 @@ pub(crate) async fn report_watch(
     let anchors = watches
         .iter()
         .map(|watch| WatchAnchor {
-            name: watch.typed.clone(),
+            name: clean_typed(&watch.typed),
             path: watch.path.display().to_string(),
         })
         .collect();
@@ -692,3 +695,31 @@ pub fn status_running(runtime: &Path) -> Result<String, String> {
     }
 }
 
+#[cfg(test)]
+mod hub_name_test {
+    use std::path::PathBuf;
+
+    use sinkd_core::Watch;
+
+    use super::{key_of, paired_user};
+
+    #[test]
+    fn dot_segments_are_resolved_before_the_hub_sees_them() {
+        let key = |typed: &str| {
+            key_of(&Watch {
+                path: PathBuf::from("/unused"),
+                typed: typed.into(),
+                ignore: Vec::new(),
+            })
+        };
+        let user = paired_user();
+        assert_eq!(key("~/a/../b"), format!("{user}/b"));
+        assert_eq!(key("~/./a//b/"), format!("{user}/a/b"));
+        assert_eq!(key("/srv/x/../y"), format!("{user}/abs/srv/y"));
+        let above = std::path::Path::new(&std::env::var("HOME").unwrap())
+            .parent()
+            .unwrap()
+            .join("other");
+        assert_eq!(key("~/../other"), format!("{user}/abs{}", above.display()));
+    }
+}

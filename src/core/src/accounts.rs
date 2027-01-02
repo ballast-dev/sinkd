@@ -49,7 +49,8 @@ static TURN: Mutex<()> = Mutex::new(());
 #[must_use]
 pub fn normalize_user(name: &str) -> Option<String> {
     let user = name.trim().to_ascii_lowercase();
-    if user.is_empty() || user == "share" || user.len() > 32 {
+    // The name is also the user's directory on the hub.
+    if matches!(user.as_str(), "" | "." | ".." | ".sinkd" | "share") || user.len() > 32 {
         return None;
     }
     if !user
@@ -392,6 +393,13 @@ mod tests {
         assert!(!user_matches(dir.path(), "tony", "wrong-password"));
         assert!(!user_matches(dir.path(), "missing", "password1"));
         assert!(!account_exists(dir.path(), "missing"));
+    }
+
+    #[test]
+    fn names_that_are_not_folders_are_refused() {
+        for name in [".", "..", ".sinkd"] {
+            assert!(normalize_user(name).is_none(), "{name}");
+        }
     }
 
     #[test]

@@ -60,6 +60,7 @@ impl HubClient {
     }
 
     pub async fn drop_anchor(&self, name: String, delete: bool) -> Result<(), String> {
+        let name = sinkd_core::clean_typed(&name);
         match self.rpc(Body::Drop { name, delete }).await? {
             Reply::Ok => Ok(()),
             Reply::Failed { message } => Err(message),
