@@ -26,12 +26,14 @@ pub async fn open_session(
     let ca = esc(ca_pem);
     let cert = esc(cert_pem);
     let key = esc(key_pem);
-    let (mode, listen, connect, tls_identity, acl) = match role {
+    let (mode, listen, connect, tls_identity, limits, acl) = match role {
         Role::Server { bind, port } => (
             "router".to_string(),
             format!("[\"tls/{}\"]", host_port(bind, port)),
             "[]".to_string(),
             format!("listen_private_key: \"{key}\", listen_certificate: \"{cert}\","),
+            // Twice `sinkd_proto::MAX_REQUEST`, so the hub can still say why it refused one.
+            "rx: { max_message_size: 268435456 },",
             // Only the hub may answer queries or publish heads. Paired devices
             // share this network, so a client certificate must not be enough
             // to pose as the hub. Devices may receive those puts; the router
@@ -63,6 +65,7 @@ pub async fn open_session(
                 endpoints,
                 format!("connect_private_key: \"{key}\", connect_certificate: \"{cert}\","),
                 "",
+                "",
             )
         }
     };
@@ -75,6 +78,7 @@ pub async fn open_session(
             transport: {{
                 shared_memory: {{ enabled: false }},
                 link: {{
+                    {limits}
                     protocols: ["tls"],
                     tls: {{
                         enable_mtls: true,

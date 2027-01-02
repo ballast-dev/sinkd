@@ -16,12 +16,18 @@ use sinkd_core::{
 use sinkd_engine::{BootClock, CommitReply, HubStore, PushChange};
 use sinkd_proto::{
     decode, encode, event_key, rpc_key, up_key, AnchorInfo, Body, Change, EntryInfo, HeadEvent,
-    Reply, Request, TreeFile, WatchAnchor, WireEntry, VERSION,
+    Reply, Request, TreeFile, WatchAnchor, WireEntry, MAX_ENTRIES, MAX_REQUEST, VERSION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::time::timeout;
+
+/// Control requests answered at once.
+const MAX_REQUESTS: usize = 64;
+
+/// File byte connections open at once, with or without a token yet.
+const MAX_TRANSFERS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AnchorStore {
@@ -276,6 +282,8 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    let requests = Arc::new(Semaphore::new(MAX_REQUESTS));
+    let transfers = Arc::new(Semaphore::new(MAX_TRANSFERS));
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -310,11 +318,16 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
             }
             accepted = data_listener.accept() => {
                 if let Ok((sock, addr)) = accepted {
+                    let Ok(slot) = Arc::clone(&transfers).try_acquire_owned() else {
+                        log::warn!("data {addr}: too many connections");
+                        continue;
+                    };
                     log::debug!("data {addr}: connected");
                     let hub = Arc::clone(&hub);
                     let session = session.clone();
                     let server_id = identity.id.clone();
                     tokio::spawn(async move {
+                        let _slot = slot;
                         if let Err(e) = handle_data(sock, &hub, &session, &server_id).await {
                             log::warn!("data {addr}: {e}");
                         }
@@ -328,9 +341,10 @@ pub async fn run(mut settings: ServerSettings) -> Result<(), String> {
                 let data_port = settings.data_port;
                 let session = session.clone();
                 let server_id = identity.id.clone();
+                let requests = Arc::clone(&requests);
                 tokio::spawn(async move {
                     let payload = query.payload().cloned();
-                    let reply = answer(&hub, data_port, payload.as_ref()).await;
+                    let reply = admit(&requests, &hub, data_port, payload.as_ref()).await;
                     if let Reply::Committed { head } = &reply {
                         if let Some(payload) = payload.as_ref() {
                             if let Ok(request) = decode::<Request>(&payload.to_bytes()) {
@@ -491,12 +505,46 @@ where
     Ok(())
 }
 
+/// [`answer`] while a request slot is free.
+async fn admit(
+    slots: &Semaphore,
+    hub: &SharedHub,
+    data_port: u16,
+    payload: Option<&zenoh::bytes::ZBytes>,
+) -> Reply {
+    let Ok(_slot) = slots.try_acquire() else {
+        return Reply::Failed {
+            message: "hub busy".into(),
+        };
+    };
+    answer(hub, data_port, payload).await
+}
+
+/// How many changes, paths, or folders a request names.
+fn entries(body: &Body) -> usize {
+    match body {
+        Body::Push { changes, .. } => changes.len(),
+        Body::Pull { paths, .. } | Body::Commit { paths, .. } => paths.len(),
+        Body::Watch { anchors, .. } => anchors.len(),
+        Body::Tree { .. }
+        | Body::Anchors
+        | Body::List { .. }
+        | Body::Get { .. }
+        | Body::Drop { .. } => 0,
+    }
+}
+
 async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::ZBytes>) -> Reply {
     let Some(payload) = payload else {
         return Reply::Failed {
             message: "empty query".into(),
         };
     };
+    if payload.len() > MAX_REQUEST {
+        return Reply::Failed {
+            message: format!("request over {MAX_REQUEST} bytes"),
+        };
+    }
     let request: Request = match decode(&payload.to_bytes()) {
         Ok(request) => request,
         Err(e) => return Reply::Failed { message: e },
@@ -504,6 +552,11 @@ async fn answer(hub: &SharedHub, data_port: u16, payload: Option<&zenoh::bytes::
     if request.version != VERSION {
         return Reply::Failed {
             message: "protocol version mismatch".into(),
+        };
+    }
+    if entries(&request.body) > MAX_ENTRIES {
+        return Reply::Failed {
+            message: format!("one request may name at most {MAX_ENTRIES} files"),
         };
     }
     // `Body` carries no secret, token, or key.
@@ -1929,6 +1982,36 @@ mod name_test {
         let reply = ask(&hub, commit).await;
         assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
         assert!(std::fs::symlink_metadata(tmp.path().join("sync/tony/notes/inner")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_past_the_limit_is_told_the_hub_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let reply = super::admit(&tokio::sync::Semaphore::new(0), &hub, 1, None).await;
+        assert!(
+            matches!(&reply, Reply::Failed { message } if message == "hub busy"),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_are_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = doored(tmp.path()).await;
+        let large = Body::Watch {
+            host: "h".repeat(129 * 1024 * 1024),
+            anchors: Vec::new(),
+        };
+        let reply = ask(&hub, large).await;
+        assert!(matches!(reply, Reply::Failed { .. }), "size: {reply:?}");
+        let many = Body::Pull {
+            name: "notes".into(),
+            paths: vec!["a".into(); 500_001],
+            encryption: false,
+        };
+        let reply = ask(&hub, many).await;
+        assert!(matches!(reply, Reply::Failed { .. }), "count");
     }
 
     #[test]

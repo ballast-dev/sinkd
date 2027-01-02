@@ -224,6 +224,11 @@ impl Hub {
         self.server = None;
     }
 
+    /// A raw connection to the file byte port.
+    pub fn data_socket(&self) -> TcpStream {
+        TcpStream::connect(("127.0.0.1", self.data)).expect("data port")
+    }
+
     /// Freezes the hub process mid-transfer.
     pub fn freeze(&self) {
         self.hub_signal("-STOP");

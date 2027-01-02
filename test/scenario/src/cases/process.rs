@@ -1,6 +1,7 @@
 //! Process-level faults the simulator cannot cover: real kills, resume, and bursts.
 
 use std::fs;
+use std::io::Read;
 use std::thread;
 use std::time::Duration;
 
@@ -165,4 +166,16 @@ fn rename_on_events_alone() {
     hub.wait("rename reached bob", &[&alice, &bob], || {
         bob.read("new.txt").as_deref() == Some("moved\n") && bob.read("old.txt").is_none()
     });
+}
+
+#[test]
+fn hub_bounds_data_connections() {
+    let hub = Hub::start();
+    let _held: Vec<_> = (0..64).map(|_| hub.data_socket()).collect();
+    let mut extra = hub.data_socket();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let closed = extra.read(&mut [0_u8; 1]);
+    assert!(matches!(closed, Ok(0)), "{closed:?}");
 }
