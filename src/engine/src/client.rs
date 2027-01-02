@@ -184,24 +184,38 @@ impl ClientPass<'_> {
         probe.step("pull");
         if !keep_local.is_empty() {
             let staging = Staging::open(&self.root).map_err(|e| e.to_string())?;
-            link.pull(&self.name, &keep_local, &staging.dir)?;
+            let vanished = link.pull(&self.name, &keep_local, &staging.dir)?;
+            let mut missed = Vec::new();
             for path in &keep_local {
                 let expected = hub_files
                     .get(path)
                     .ok_or_else(|| format!("hub tree missing {path}"))?;
-                staging.verify(path, expected).map_err(|e| e.to_string())?;
-                self.save_conflict(path, expected, &staging.dir, path)?;
+                match staging.verify(path, expected) {
+                    Ok(()) => self.save_conflict(path, expected, &staging.dir, path)?,
+                    Err(_) if vanished => missed.push(path.clone()),
+                    Err(err) => return Err(err.to_string()),
+                }
             }
+            // Do not overwrite a hub copy that could not be kept first.
+            pushes.retain(|path| !missed.contains(path));
         }
         if !pulls.is_empty() {
             let staging = Staging::open(&self.root).map_err(|e| e.to_string())?;
-            link.pull(&self.name, &pulls, &staging.dir)?;
+            let vanished = link.pull(&self.name, &pulls, &staging.dir)?;
+            let mut missed = Vec::new();
             for path in &pulls {
                 probe.step("verify");
                 let expected = hub_files
                     .get(path)
                     .ok_or_else(|| format!("hub tree missing {path}"))?;
-                staging.verify(path, expected).map_err(|e| e.to_string())?;
+                match staging.verify(path, expected) {
+                    Ok(()) => {}
+                    Err(_) if vanished => {
+                        missed.push(path.clone());
+                        continue;
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
                 probe.step("swap");
                 match swap_in(&staging, path, local.get(path)) {
                     Ok(Some(item)) => displaced.push(item),
@@ -213,6 +227,7 @@ impl ClientPass<'_> {
                 }
                 report.pulled += 1;
             }
+            pulls.retain(|path| !missed.contains(path));
         }
 
         probe.step("delete");
@@ -244,16 +259,25 @@ impl ClientPass<'_> {
                 });
             }
             let need = link.push(&self.name, &changes, &self.root)?;
-            probe.step("commit");
-            match link.commit(need.token, &pushes)? {
-                CommitReply::Committed { .. } => {
-                    report.pushed = pushes.len();
-                    for path in &pushes {
-                        journal.clear(path);
+            // What disappeared while being sent did not arrive. Leave it out; the
+            // next pass acts on what is there then.
+            let top = Root::open(&self.root).map_err(|e| e.to_string())?;
+            pushes.retain(|path| {
+                !local_index.files.contains_key(path)
+                    || safe_rel(path).is_ok_and(|rel| top.metadata(rel).is_ok())
+            });
+            if !pushes.is_empty() {
+                probe.step("commit");
+                match link.commit(need.token, &pushes)? {
+                    CommitReply::Committed { .. } => {
+                        report.pushed = pushes.len();
+                        for path in &pushes {
+                            journal.clear(path);
+                        }
                     }
-                }
-                CommitReply::Rejected { paths } => {
-                    return Err(format!("hub rejected {}", paths.join(",")));
+                    CommitReply::Rejected { paths } => {
+                        return Err(format!("hub rejected {}", paths.join(",")));
+                    }
                 }
             }
         }

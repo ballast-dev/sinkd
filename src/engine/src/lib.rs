@@ -43,7 +43,9 @@ pub const HUB_BUSY: &str = "hub busy";
 /// Byte movement and hub RPCs. Production uses Zenoh and reflect; the simulator copies files.
 pub trait Link {
     fn tree(&mut self, name: &str, known_head: u64) -> Result<TreeReply, String>;
-    fn pull(&mut self, name: &str, paths: &[String], dest: &std::path::Path) -> Result<(), String>;
+    /// `true` when something disappeared from the hub during the transfer.
+    fn pull(&mut self, name: &str, paths: &[String], dest: &std::path::Path)
+        -> Result<bool, String>;
     fn push(
         &mut self,
         name: &str,

@@ -19,6 +19,8 @@ pub struct World {
     pub head: u64,
     pub client: PathBuf,
     pub state: PathBuf,
+    /// A path that disappears from the sending side in the next transfers.
+    pub vanish: Option<String>,
     pending: Vec<PushChange>,
 }
 
@@ -32,6 +34,7 @@ impl World {
             head: 0,
             state: tmp.path().join("client-state"),
             client,
+            vanish: None,
             pending: Vec::new(),
             tmp,
         }
@@ -78,11 +81,15 @@ impl Link for World {
             .tree(KEY, known_head, self.head, "hub", "hub", &clock)
     }
 
-    fn pull(&mut self, _name: &str, paths: &[String], dest: &Path) -> Result<(), String> {
+    fn pull(&mut self, _name: &str, paths: &[String], dest: &Path) -> Result<bool, String> {
         for path in paths {
             let to = dest.join(path);
             fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
-            let from = self.hub(path);
+            let mut from = self.hub(path);
+            if self.vanish.as_ref() == Some(path) {
+                // Staging holds the seeded local copy and nothing newer arrives.
+                from = self.here(path);
+            }
             if let Ok(target) = fs::read_link(&from) {
                 std::os::unix::fs::symlink(target, to).map_err(|e| e.to_string())?;
             } else if fs::copy(&from, &to).is_err() {
@@ -91,7 +98,7 @@ impl Link for World {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(())
+        Ok(self.vanish.is_some())
     }
 
     fn push(
@@ -103,6 +110,10 @@ impl Link for World {
         let need = self.store.needed(KEY, changes);
         for change in changes {
             let Some(entry) = &change.new else { continue };
+            if self.vanish.as_ref() == Some(&change.path) {
+                fs::remove_file(src.join(&change.path)).map_err(|e| e.to_string())?;
+                continue;
+            }
             if need.contains(&change.path) {
                 let bytes =
                     (entry.kind == Kind::File).then(|| fs::read(src.join(&change.path)).unwrap());
@@ -117,8 +128,10 @@ impl Link for World {
         })
     }
 
-    fn commit(&mut self, _token: [u8; 16], _paths: &[String]) -> Result<CommitReply, String> {
-        let reply = self.store.commit(KEY, self.head, "client", &self.pending)?;
+    fn commit(&mut self, _token: [u8; 16], paths: &[String]) -> Result<CommitReply, String> {
+        let mut changes = self.pending.clone();
+        changes.retain(|change| paths.contains(&change.path));
+        let reply = self.store.commit(KEY, self.head, "client", &changes)?;
         if let CommitReply::Committed { head } = reply {
             self.head = head;
         }

@@ -34,7 +34,7 @@ impl Link for BlockingLink {
     fn tree(&mut self, name: &str, known_head: u64) -> Result<TreeReply, String> {
         self.handle.block_on(self.inner.tree(name, known_head))
     }
-    fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<(), String> {
+    fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<bool, String> {
         self.handle.block_on(self.inner.pull(name, paths, dest))
     }
     fn push(
@@ -95,7 +95,7 @@ impl ZenohLink {
         }
     }
 
-    async fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<(), String> {
+    async fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<bool, String> {
         match self
             .rpc(Body::Pull {
                 name: name.to_string(),
@@ -168,6 +168,7 @@ impl ZenohLink {
                     )
                     .await?;
                 }
+                // A file that vanished is caught by the pass: it is gone from disk.
                 Ok(PushNeed { token, need })
             }
             Reply::Failed { message } => Err(message),
@@ -239,7 +240,7 @@ async fn transfer_paths(
     live: &Arc<status::Live>,
     anchor: &str,
     cancel: Option<sinkd_engine::Cancel>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let host = settings.server.clone();
     let dir = dir.to_path_buf();
     let paths = paths.to_vec();
@@ -268,12 +269,12 @@ async fn transfer_paths(
             key,
             false,
         )
-        .map(|_| ())
+        .map(|stats| stats.vanished)
     })
     .await;
     let result = joined.map_err(|e| e.to_string()).and_then(|inner| inner);
     match &result {
-        Ok(()) => live.finish(&anchor),
+        Ok(_) => live.finish(&anchor),
         Err(error) => live.fail(&anchor, error),
     }
     result

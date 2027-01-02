@@ -69,7 +69,7 @@ impl Link for MemLink<'_> {
         )
     }
 
-    fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<(), String> {
+    fn pull(&mut self, name: &str, paths: &[String], dest: &Path) -> Result<bool, String> {
         if self.cut {
             return Err("cut".into());
         }
@@ -77,7 +77,7 @@ impl Link for MemLink<'_> {
         for path in paths {
             copy_entry(&src.join(path), &dest.join(path))?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn push(&mut self, name: &str, changes: &[PushChange], src: &Path) -> Result<PushNeed, String> {

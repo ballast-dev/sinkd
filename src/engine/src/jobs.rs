@@ -19,6 +19,7 @@ const OK: i32 = sys::reflect_code_REFLECT_OK.cast_signed();
 const IDLE: i32 = sys::reflect_code_REFLECT_JOB_IDLE.cast_signed();
 const RUNNING: i32 = sys::reflect_code_REFLECT_JOB_RUNNING.cast_signed();
 const DEL_LIMIT: i32 = sys::reflect_code_REFLECT_ERR_DEL_LIMIT.cast_signed();
+const VANISHED: i32 = sys::reflect_code_REFLECT_ERR_VANISHED.cast_signed();
 
 // The filter runs on several libreflect threads at once.
 const _: () = {
@@ -76,6 +77,8 @@ pub struct Stats {
     pub files: i32,
     pub bytes: i64,
     pub deleted: i32,
+    /// Something disappeared from the source during the run. The rest was copied.
+    pub vanished: bool,
 }
 
 fn stats_of(result: &sys::reflect_result) -> Stats {
@@ -84,6 +87,7 @@ fn stats_of(result: &sys::reflect_result) -> Stats {
             files: 0,
             bytes: 0,
             deleted: 0,
+            vanished: code_of(result.code) == VANISHED,
         };
     }
     let stats = unsafe { &*result.stats };
@@ -91,6 +95,7 @@ fn stats_of(result: &sys::reflect_result) -> Stats {
         files: stats.xferred_files,
         bytes: stats.total_transferred_size,
         deleted: stats.deleted_files,
+        vanished: code_of(result.code) == VANISHED,
     }
 }
 
@@ -363,7 +368,7 @@ impl Job {
 
     pub fn run(&mut self) -> Result<Stats, String> {
         let result = unsafe { sys::reflect_job_run(&raw mut self.raw) };
-        explain(&result, &[OK])?;
+        explain(&result, &[OK, VANISHED])?;
         Ok(stats_of(&result))
     }
 }
@@ -1153,5 +1158,57 @@ mod tests {
         try_receive(&src, &stage).unwrap();
         assert!(!outside.join("new").exists());
         assert_eq!(fs::read_to_string(stage.join("door/new")).unwrap(), "n");
+    }
+
+    /// Passes bytes on, and removes `gone` before the first reply reaches the sender.
+    fn send_while_removing(src: &Path, dst: &Path, gone: PathBuf) -> (Result<Stats, String>, Result<Stats, String>) {
+        use std::io::{Read, Write};
+        let receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+        let middle = TcpListener::bind("127.0.0.1:0").unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+        let middle_addr = middle.local_addr().unwrap();
+        let dst = dst.to_path_buf();
+        let recv = thread::spawn(move || {
+            let (sock, _) = receiver.accept().unwrap();
+            sync_socket(&sock, Side::Receive, &dst, Opts::default(), Rules::default(), None)
+        });
+        let proxy = thread::spawn(move || {
+            let (mut near, _) = middle.accept().unwrap();
+            let mut far = TcpStream::connect(receiver_addr).unwrap();
+            let (mut near_back, mut far_back) =
+                (near.try_clone().unwrap(), far.try_clone().unwrap());
+            let back = thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = far_back.read(&mut buf) {
+                    let _ = fs::remove_file(&gone);
+                    if near_back.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = near_back.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut near, &mut far);
+            let _ = far.shutdown(std::net::Shutdown::Write);
+            back.join().unwrap();
+        });
+        let sock = TcpStream::connect(middle_addr).unwrap();
+        let sent = sync_socket(&sock, Side::Send, src, Opts::default(), Rules::default(), None);
+        drop(sock);
+        proxy.join().unwrap();
+        (sent, recv.join().unwrap())
+    }
+
+    #[test]
+    fn a_file_that_vanishes_mid_run_does_not_fail_either_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        write(src.join("gone"), "g");
+        write(src.join("kept"), "k");
+        fs::create_dir_all(&dst).unwrap();
+        let (sent, got) = send_while_removing(&src, &dst, src.join("gone"));
+        sent.unwrap();
+        got.unwrap();
+        assert_eq!(fs::read_to_string(dst.join("kept")).unwrap(), "k");
+        assert!(!dst.join("gone").exists());
     }
 }
